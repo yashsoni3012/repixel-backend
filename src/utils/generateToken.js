@@ -129,7 +129,7 @@ export function getAccessCookieOptions(isAdmin = false) {
   return {
     httpOnly: true,
     secure: env.isProduction,
-    sameSite: 'lax',
+    sameSite: env.isProduction ? 'none' : 'lax',
     path: '/',
     maxAge: isAdmin ? env.jwt.adminAccessMaxAgeMs : env.jwt.accessMaxAgeMs,
   };
@@ -139,7 +139,7 @@ export function getRefreshCookieOptions(isAdmin = false) {
   return {
     httpOnly: true,
     secure: env.isProduction,
-    sameSite: 'lax',
+    sameSite: env.isProduction ? 'none' : 'lax',
     path: '/',
     maxAge: isAdmin ? env.jwt.adminRefreshMaxAgeMs : env.jwt.refreshMaxAgeMs,
   };
@@ -149,7 +149,7 @@ export function getCsrfCookieOptions() {
   return {
     httpOnly: false,
     secure: env.isProduction,
-    sameSite: 'lax',
+    sameSite: env.isProduction ? 'none' : 'lax',
     path: '/',
     maxAge: env.jwt.refreshMaxAgeMs,
   };

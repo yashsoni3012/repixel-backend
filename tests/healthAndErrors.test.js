@@ -40,6 +40,16 @@ describe('Health, Security & Error Handling', () => {
     expect(res.status).toBe(204);
     expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173');
     expect(res.headers['access-control-allow-credentials']).toBe('true');
+
+    const vercelRes = await request(app)
+      .get('/api/v1/health')
+      .set('Origin', 'https://repixel-frontend.vercel.app');
+
+    expect(vercelRes.status).toBe(200);
+    expect(vercelRes.headers['access-control-allow-origin']).toBe(
+      'https://repixel-frontend.vercel.app'
+    );
+    expect(vercelRes.headers['access-control-allow-credentials']).toBe('true');
   });
 
   it('falls back gracefully in withTransaction and processingQueue when standalone/disabled', async () => {

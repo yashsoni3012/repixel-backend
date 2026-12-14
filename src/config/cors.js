@@ -33,6 +33,8 @@ export const corsOptions = {
     'X-AI-Signature',
     'X-Setup-Key',
     'Idempotency-Key',
+    'Cache-Control',
+    'Pragma',
   ],
   exposedHeaders: ['X-Total-Count', 'X-Request-Id'],
   maxAge: 86400,

@@ -35,8 +35,14 @@ export function parseDurationMs(expr, fallbackMs) {
   return num * (multipliers[unit] || 1000);
 }
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:5173',
+  'https://repixel-frontend.vercel.app',
+];
+
 const parseOrigins = () => {
   const raw = [
+    ...DEFAULT_ALLOWED_ORIGINS,
     process.env.CLIENT_URL,
     process.env.ADMIN_CLIENT_URL,
     ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
