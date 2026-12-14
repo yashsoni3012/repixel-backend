@@ -1,0 +1,317 @@
+import crypto from 'crypto';
+import net from 'net';
+import env from '../config/env.js';
+import AIModel from '../models/AIModel.js';
+import {
+  AI_ENDPOINT_CATALOG,
+  DEFAULT_AI_MODELS,
+  normalizeToolIdentifier,
+  normalizeToolName,
+} from '../constants/imageTools.js';
+import ApiError from '../utils/ApiError.js';
+import logger from '../utils/logger.js';
+
+export async function ensureDefaultAIModels() {
+  const defaults = Object.values(DEFAULT_AI_MODELS);
+  for (const model of defaults) {
+    await AIModel.updateOne(
+      { modelId: model.id },
+      {
+        $setOnInsert: {
+          modelId: model.id,
+          name: model.name,
+          tool: model.tool,
+          version: model.version,
+          enabled: model.enabled,
+          endpointPath: model.endpointPath,
+          creditCost: model.creditCost,
+          timeoutMs: model.timeoutMs,
+          maxResolution: model.maxResolution,
+          defaultSettings: model.defaultSettings,
+        },
+      },
+      { upsert: true }
+    );
+  }
+}
+
+export async function resolveToolNameFromDB(rawTool) {
+  const mapped = normalizeToolName(rawTool);
+  if (mapped) {
+    return mapped;
+  }
+
+  const raw = String(rawTool || '').trim().toLowerCase();
+  if (!raw) return null;
+  const snake = normalizeToolIdentifier(raw);
+
+  const model = await AIModel.findOne({
+    $or: [{ tool: raw }, { tool: snake }, { modelId: raw }, { aliases: raw }],
+  }).lean();
+
+  return model ? model.tool : null;
+}
+
+export async function getAvailableAIEndpoints(timeoutMs = 2000) {
+  const catalogByPath = new Map(
+    AI_ENDPOINT_CATALOG.map((entry) => [entry.endpointPath, entry])
+  );
+
+  let aiServiceAvailable = false;
+  let livePaths = [];
+  let serviceMessage = null;
+
+  if (env.aiService.url) {
+    try {
+      const res = await fetch(`${env.aiService.url}/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        aiServiceAvailable = data?.status === 'ok';
+        if (Array.isArray(data?.endpoints)) {
+          livePaths = data.endpoints;
+        } else if (Array.isArray(data?.tools)) {
+          livePaths = data.tools.map((t) => `/api/ai/${t}`);
+        }
+      }
+    } catch (err) {
+      serviceMessage = err?.message || 'AI service unreachable';
+    }
+  }
+
+  const liveSet = new Set(livePaths);
+  const allPaths = [...new Set([...AI_ENDPOINT_CATALOG.map((e) => e.endpointPath), ...livePaths])];
+
+  const endpoints = allPaths.map((endpointPath) => {
+    const meta = catalogByPath.get(endpointPath);
+    return {
+      endpointPath,
+      label: meta?.label || endpointPath.replace('/api/ai/', '').replace(/-/g, ' '),
+      suggestedTool:
+        meta?.suggestedTool ||
+        normalizeToolIdentifier(endpointPath.replace('/api/ai/', '')),
+      defaultSettings: meta?.defaultSettings || {},
+      live: aiServiceAvailable ? liveSet.has(endpointPath) : null,
+    };
+  });
+
+  return {
+    aiServiceAvailable,
+    serviceUrl: env.aiService.url || null,
+    message: serviceMessage,
+    endpoints,
+  };
+}
+
+export async function assertSupportedAIEndpoint(endpointPath) {
+  const normalized = String(endpointPath || '').trim();
+  if (!/^\/api\/ai\/[a-z0-9-]+$/.test(normalized)) {
+    throw ApiError.badRequest(
+      'Invalid endpointPath. Expected format: /api/ai/<tool-endpoint>'
+    );
+  }
+
+  return normalized;
+}
+
+export async function getModelForTool(toolName) {
+  let model = await AIModel.findOne({ tool: toolName }).lean();
+  if (!model) {
+    const fallback = DEFAULT_AI_MODELS[toolName];
+    if (!fallback) {
+      throw ApiError.badRequest(`Unsupported AI tool: ${toolName}`);
+    }
+    await ensureDefaultAIModels();
+    model = await AIModel.findOne({ tool: toolName }).lean();
+  }
+
+  if (!model || !model.enabled) {
+    throw ApiError.serviceUnavailable(`AI model for tool "${toolName}" is currently disabled`);
+  }
+
+  return model;
+}
+
+export function buildAIServiceSignature(payloadString, timestamp) {
+  if (!env.aiService.secret) {
+    return null;
+  }
+  return crypto
+    .createHmac('sha256', env.aiService.secret)
+    .update(`${timestamp}.${payloadString}`)
+    .digest('hex');
+}
+
+export function verifyAIServiceCallbackSignature(rawBody, timestamp, signature) {
+  if (!env.aiService.secret || !signature || !timestamp) {
+    return false;
+  }
+
+  const expected = buildAIServiceSignature(rawBody, timestamp);
+  const sigBuf = Buffer.from(String(signature));
+  const expBuf = Buffer.from(String(expected));
+  if (sigBuf.length !== expBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+export async function checkAIServiceReachable(timeoutMs = 1500) {
+  if (!env.aiService.url || !env.aiService.secret) {
+    return {
+      available: false,
+      code: 'AI_SERVICE_NOT_CONFIGURED',
+      message: 'AI processing service is not configured on the server',
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(env.aiService.url);
+  } catch {
+    return {
+      available: false,
+      code: 'AI_SERVICE_INVALID_URL',
+      message: 'Configured AI_SERVICE_URL is invalid',
+    };
+  }
+
+  const host = parsed.hostname;
+  const port = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === 'https:'
+      ? 443
+      : 80;
+
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.on('connect', () => finish({ available: true }));
+    socket.on('timeout', () =>
+      finish({
+        available: false,
+        code: 'AI_SERVICE_UNAVAILABLE',
+        message: `AI processing service at ${env.aiService.url} is unreachable (timed out). Please start the Python AI service.`,
+      })
+    );
+    socket.on('error', (err) =>
+      finish({
+        available: false,
+        code: 'AI_SERVICE_UNAVAILABLE',
+        message: `AI processing service at ${env.aiService.url} is unreachable (${err.code || err.message}). Please start the Python AI service.`,
+      })
+    );
+  });
+}
+
+export async function assertAIServiceAvailable(timeoutMs = 1500) {
+  const status = await checkAIServiceReachable(timeoutMs);
+  if (!status.available) {
+    throw ApiError.serviceUnavailable(status.message, [
+      { field: 'aiService', message: status.message },
+    ]);
+  }
+  return status;
+}
+
+/**
+ * Invokes the external Python AI service.
+ * Never fakes or simulates AI output: if the service is unconfigured, unreachable,
+ * times out, or returns an error, throws a structured error so the job fails cleanly
+ * and reserved credits are refunded.
+ */
+export async function invokePythonAIService({
+  job,
+  inputImageUrl,
+  modelConfig,
+}) {
+  if (!env.aiService.url || !env.aiService.secret) {
+    const err = new Error('AI processing service is not configured');
+    err.code = 'AI_SERVICE_NOT_CONFIGURED';
+    err.retryable = false;
+    throw err;
+  }
+
+  const endpoint = `${env.aiService.url}${modelConfig.endpointPath}`;
+  const requestBody = JSON.stringify({
+    jobId: String(job._id),
+    userId: String(job.user),
+    toolName: job.toolName,
+    modelId: modelConfig.modelId,
+    inputImageUrl,
+    settings: {
+      ...(modelConfig.defaultSettings || {}),
+      ...(job.settings || {}),
+    },
+  });
+
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = buildAIServiceSignature(requestBody, timestamp);
+  const timeoutMs = modelConfig.timeoutMs || env.aiService.timeoutMs;
+
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-AI-Timestamp': timestamp,
+        'X-AI-Signature': signature,
+        'X-Internal-Service': 'repixel-node-api',
+      },
+      body: requestBody,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (networkErr) {
+    const isTimeout = networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError';
+    const err = new Error(
+      isTimeout
+        ? `AI processing timed out after ${timeoutMs}ms`
+        : `AI service unreachable: ${networkErr.message}`
+    );
+    err.code = isTimeout ? 'AI_PROCESSING_TIMEOUT' : 'AI_SERVICE_UNAVAILABLE';
+    err.retryable = true;
+    logger.error('Python AI service request failed', {
+      jobId: String(job._id),
+      endpoint,
+      code: err.code,
+      message: err.message,
+    });
+    throw err;
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const err = new Error(
+      data?.message || `AI service returned HTTP ${response.status}`
+    );
+    err.code = data?.code || 'AI_SERVICE_ERROR';
+    err.retryable = response.status >= 500 || response.status === 429;
+    throw err;
+  }
+
+  if (!data || (!data.outputBase64 && !data.outputUrl)) {
+    const err = new Error('AI service returned an invalid response without output image');
+    err.code = 'AI_INVALID_RESPONSE';
+    err.retryable = false;
+    throw err;
+  }
+
+  return data;
+}
