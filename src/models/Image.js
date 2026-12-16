@@ -126,5 +126,16 @@ imageSchema.plugin(seqIdPlugin, 'images');
 imageSchema.index({ user: 1, createdAt: -1 });
 imageSchema.index({ status: 1, createdAt: -1 });
 
+imageSchema.index(
+  { processingJob: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      kind: 'processed',
+      processingJob: { $type: 'number' },
+    },
+  }
+);
+
 const Image = mongoose.model('Image', imageSchema);
 export default Image;

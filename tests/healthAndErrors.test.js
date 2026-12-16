@@ -4,7 +4,7 @@ import app from '../src/app.js';
 import AIModel from '../src/models/AIModel.js';
 import SubscriptionPlan from '../src/models/SubscriptionPlan.js';
 import SystemSetting from '../src/models/SystemSetting.js';
-import { withTransaction } from '../src/config/db.js';
+import { sanitizeMongoUri, withTransaction } from '../src/config/db.js';
 import { getRedisStatus, initProcessingQueue } from '../src/jobs/processingQueue.js';
 import {
   buildPaginatedResult,
@@ -40,6 +40,18 @@ describe('Health, Security & Error Handling', () => {
     expect(res.status).toBe(204);
     expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173');
     expect(res.headers['access-control-allow-credentials']).toBe('true');
+
+    const pnaPreflight = await request(app)
+      .options('/api/v1/plans')
+      .set('Origin', 'https://repixel-frontend.vercel.app')
+      .set('Access-Control-Request-Method', 'GET')
+      .set('Access-Control-Request-Private-Network', 'true');
+
+    expect(pnaPreflight.status).toBe(204);
+    expect(pnaPreflight.headers['access-control-allow-origin']).toBe(
+      'https://repixel-frontend.vercel.app'
+    );
+    expect(pnaPreflight.headers['access-control-allow-private-network']).toBe('true');
 
     const vercelRes = await request(app)
       .get('/api/v1/health')
@@ -240,5 +252,14 @@ describe('Health, Security & Error Handling', () => {
     expect(res.body.data.items.map((t) => t.id)).toEqual([2, 1]);
     expect(res.body.data.tools).toBeUndefined();
     expect(res.body.data.pagination).toMatchObject({ total: 2, page: 1, limit: 20 });
+  });
+
+  it('sanitizeMongoUri encodes unescaped @ characters inside MongoDB password', () => {
+    const broken = 'mongodb+srv://yash:pass@1976@cluster0.abc.mongodb.net/repixel?retryWrites=true';
+    expect(sanitizeMongoUri(broken)).toBe(
+      'mongodb+srv://yash:pass%401976@cluster0.abc.mongodb.net/repixel?retryWrites=true'
+    );
+    const valid = 'mongodb+srv://yash:pass%401976@cluster0.abc.mongodb.net/repixel';
+    expect(sanitizeMongoUri(valid)).toBe(valid);
   });
 });

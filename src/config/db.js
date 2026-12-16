@@ -4,6 +4,35 @@ import logger from '../utils/logger.js';
 
 let transactionSupported = null;
 
+export function sanitizeMongoUri(rawUri) {
+  const trimmed = String(rawUri || '').trim().replace(/^['"]|['"]$/g, '');
+  const schemeMatch = trimmed.match(/^(mongodb(?:\+srv)?:\/\/)(.+)$/i);
+  if (!schemeMatch) return trimmed;
+
+  const [, scheme, rest] = schemeMatch;
+  const slashIdx = rest.indexOf('/');
+  const queryIdx = rest.indexOf('?');
+  const splitIdx =
+    slashIdx !== -1 && queryIdx !== -1
+      ? Math.min(slashIdx, queryIdx)
+      : slashIdx !== -1
+        ? slashIdx
+        : queryIdx;
+
+  const authority = splitIdx === -1 ? rest : rest.slice(0, splitIdx);
+  const suffix = splitIdx === -1 ? '' : rest.slice(splitIdx);
+  const lastAt = authority.lastIndexOf('@');
+
+  if (lastAt === -1) return trimmed;
+
+  const creds = authority.slice(0, lastAt);
+  const host = authority.slice(lastAt + 1);
+  if (!creds.includes('@')) return trimmed;
+
+  const encodedCreds = creds.replace(/@/g, '%40');
+  return `${scheme}${encodedCreds}@${host}${suffix}`;
+}
+
 export async function connectDatabase() {
   mongoose.set('strictQuery', true);
 
@@ -19,7 +48,7 @@ export async function connectDatabase() {
     logger.warn('MongoDB disconnected');
   });
 
-  await mongoose.connect(env.mongoUri, {
+  await mongoose.connect(sanitizeMongoUri(env.mongoUri), {
     maxPoolSize: 20,
     minPoolSize: 2,
     serverSelectionTimeoutMS: 10000,

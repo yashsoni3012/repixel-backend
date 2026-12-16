@@ -479,6 +479,7 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
       height: 100,
       bytes: 1024,
     });
+    vi.spyOn(Image, 'findOne').mockResolvedValue(null);
     vi.spyOn(Image, 'create').mockResolvedValue({
       _id: 702,
       toJSON() {

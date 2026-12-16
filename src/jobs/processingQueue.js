@@ -92,20 +92,23 @@ export async function executeProcessingJob(jobId) {
       buffer: outputBuffer,
     });
 
-    await finalizeReservedCredits({
-      userId: job.user,
-      amount: job.creditsReserved,
-      jobId: job._id,
-      description: `Credits consumed for ${job.toolName} job`,
-    });
+
 
     const outputImageId = outputImage?._id ?? outputImage?.id;
+
     if (!outputImageId) {
       const err = new Error('Processed image saved without a valid image ID');
       err.code = 'OUTPUT_IMAGE_ID_MISSING';
       err.retryable = false;
       throw err;
     }
+
+    await finalizeReservedCredits({
+      userId: job.user,
+      amount: job.creditsReserved,
+      jobId: job._id,
+      description: `Credits consumed for ${job.toolName} job`,
+    });
 
     const completedAt = new Date();
     job.status = JOB_STATUS.COMPLETED;
@@ -140,34 +143,69 @@ export async function executeProcessingJob(jobId) {
   }
 }
 
+// export async function markJobFailedAndRefund(job, errorInfo) {
+//   const completedAt = new Date();
+//   job.status = JOB_STATUS.FAILED;
+//   job.completedAt = completedAt;
+//   if (job.startedAt) {
+//     job.processingDurationMs = completedAt.getTime() - job.startedAt.getTime();
+//   }
+//   job.error = {
+//     code: errorInfo.code || 'PROCESSING_FAILED',
+//     message: errorInfo.message || 'Processing failed',
+//     retryable: Boolean(errorInfo.retryable),
+//   };
+
+//   if (job.creditsReserved > 0 && job.creditsRefunded === 0 && job.creditsConsumed === 0) {
+//     try {
+//       await refundReservedCredits({
+//         userId: job.user,
+//         amount: job.creditsReserved,
+//         jobId: job._id,
+//         description: `Automatic credit refund for failed ${job.toolName} job`,
+//       });
+//       job.creditsRefunded = job.creditsReserved;
+//     } catch (refundErr) {
+//       logger.error('Failed to refund credits after job failure', {
+//         jobId: String(job._id),
+//         message: refundErr.message,
+//       });
+//     }
+//   }
+
+//   await job.save();
+// }
+
 export async function markJobFailedAndRefund(job, errorInfo) {
   const completedAt = new Date();
+
   job.status = JOB_STATUS.FAILED;
   job.completedAt = completedAt;
+
   if (job.startedAt) {
-    job.processingDurationMs = completedAt.getTime() - job.startedAt.getTime();
+    job.processingDurationMs =
+      completedAt.getTime() - job.startedAt.getTime();
   }
+
   job.error = {
     code: errorInfo.code || 'PROCESSING_FAILED',
     message: errorInfo.message || 'Processing failed',
     retryable: Boolean(errorInfo.retryable),
   };
 
-  if (job.creditsReserved > 0 && job.creditsRefunded === 0 && job.creditsConsumed === 0) {
-    try {
-      await refundReservedCredits({
-        userId: job.user,
-        amount: job.creditsReserved,
-        jobId: job._id,
-        description: `Automatic credit refund for failed ${job.toolName} job`,
-      });
-      job.creditsRefunded = job.creditsReserved;
-    } catch (refundErr) {
-      logger.error('Failed to refund credits after job failure', {
-        jobId: String(job._id),
-        message: refundErr.message,
-      });
-    }
+  if (
+    job.creditsReserved > 0 &&
+    job.creditsRefunded === 0 &&
+    job.creditsConsumed === 0
+  ) {
+    await refundReservedCredits({
+      userId: job.user,
+      amount: job.creditsReserved,
+      jobId: job._id,
+      description: `Automatic credit refund for failed ${job.toolName} job`,
+    });
+
+    job.creditsRefunded = job.creditsReserved;
   }
 
   await job.save();
@@ -233,7 +271,7 @@ export async function initProcessingQueue() {
       },
       {
         connection: redisConnection,
-        concurrency: 4,
+        concurrency: 1,
       }
     );
 

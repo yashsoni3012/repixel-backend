@@ -66,12 +66,14 @@ export function generateSignedImageUrl(
   return generateOptimizedImageUrl(storageKey, { accessType });
 }
 
+
 export async function uploadImageBuffer({
   buffer,
   folder = CLOUDINARY_FOLDERS.ORIGINALS,
   userId = null,
   format = 'png',
   accessType = 'authenticated',
+  processingJobId = null,
 }) {
   if (!ensureCloudinaryConfigured() || !isCloudinaryConfigured()) {
     throw ApiError.serviceUnavailable(
@@ -83,10 +85,54 @@ export async function uploadImageBuffer({
     throw ApiError.badRequest('Valid image buffer is required for upload');
   }
 
-  const uniqueSegment = userId
-    ? `${String(userId)}_${crypto.randomUUID()}`
-    : crypto.randomUUID();
+  const uniqueSegment = processingJobId
+    ? `job_${String(processingJobId)}`
+    : userId
+      ? `${String(userId)}_${crypto.randomUUID()}`
+      : crypto.randomUUID();
+
   const publicId = `${folder}/${uniqueSegment}`;
+
+  // Recover an existing asset after a retry.
+  if (processingJobId) {
+    try {
+      const existing = await getCloudinaryAssetInfo(publicId, accessType);
+
+      if (existing) {
+        const optimizedUrl = generateOptimizedImageUrl(existing.public_id, {
+          accessType: existing.type || accessType,
+        });
+
+        const thumbnailUrl = generateThumbnailImageUrl(existing.public_id, {
+          accessType: existing.type || accessType,
+        });
+
+        return {
+          storageProvider: 'cloudinary',
+          publicId: existing.public_id,
+          storageKey: existing.public_id,
+          folder,
+          reused: true,
+          secureUrl: existing.secure_url,
+          optimizedUrl: optimizedUrl || existing.secure_url,
+          thumbnailUrl: thumbnailUrl || optimizedUrl || existing.secure_url,
+          resourceType: existing.resource_type || 'image',
+          accessType: existing.type || accessType,
+          format: existing.format || format,
+          width: existing.width,
+          height: existing.height,
+          bytes: existing.bytes,
+        };
+      }
+    } catch (error) {
+      // Only continue uploading if the asset genuinely does not exist.
+      if (error.http_code !== 404) {
+        throw ApiError.serviceUnavailable(
+          'Unable to verify existing Cloudinary asset'
+        );
+      }
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const uploadStream = cloudinary.uploader.upload_stream(
@@ -103,14 +149,18 @@ export async function uploadImageBuffer({
             folder,
             error: error?.message || 'Unknown upload error',
           });
+
           return reject(
-            ApiError.serviceUnavailable('Failed to upload image to cloud storage')
+            ApiError.serviceUnavailable(
+              'Failed to upload image to cloud storage'
+            )
           );
         }
 
         const optimizedUrl = generateOptimizedImageUrl(result.public_id, {
           accessType: result.type || accessType,
         });
+
         const thumbnailUrl = generateThumbnailImageUrl(result.public_id, {
           accessType: result.type || accessType,
         });
@@ -120,6 +170,7 @@ export async function uploadImageBuffer({
           publicId: result.public_id,
           storageKey: result.public_id,
           folder,
+          reused: false,
           secureUrl: result.secure_url,
           optimizedUrl: optimizedUrl || result.secure_url,
           thumbnailUrl: thumbnailUrl || optimizedUrl || result.secure_url,
@@ -136,6 +187,7 @@ export async function uploadImageBuffer({
     uploadStream.end(buffer);
   });
 }
+
 
 export async function uploadThumbnailBuffer({
   buffer,

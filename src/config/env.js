@@ -208,12 +208,14 @@ export function getEnvDiagnostics() {
 
 export function validateEnv() {
   const requiredInProduction = [
-    'MONGODB_URI',
-    'JWT_ACCESS_SECRET',
-    'JWT_REFRESH_SECRET',
-    'JWT_ADMIN_ACCESS_SECRET',
-    'JWT_ADMIN_REFRESH_SECRET',
-  ];
+  'MONGODB_URI',
+  'JWT_ACCESS_SECRET',
+  'JWT_REFRESH_SECRET',
+  'JWT_ADMIN_ACCESS_SECRET',
+  'JWT_ADMIN_REFRESH_SECRET',
+  'AI_SERVICE_URL',
+  'AI_SERVICE_SECRET',
+];
 
   if (env.isProduction) {
     const missing = requiredInProduction.filter((key) => !process.env[key]);

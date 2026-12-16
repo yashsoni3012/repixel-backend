@@ -209,6 +209,12 @@ export async function reserveCredits({
     throw ApiError.badRequest('Invalid credit reservation amount');
   }
 
+  if (amount > 0 && (!jobId || !idempotencyKey)) {
+    throw ApiError.badRequest(
+      'Job ID and idempotency key are required for credit reservation'
+    );
+  }
+
   if (amount === 0) {
     const user = await User.findById(userId).session(externalSession);
     return { user, transaction: null };

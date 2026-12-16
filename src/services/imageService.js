@@ -49,7 +49,7 @@ function attachSignedUrl(imageDoc) {
 
 async function cleanupTempFile(file) {
   if (file?.path) {
-    await fs.unlink(file.path).catch(() => {});
+    await fs.unlink(file.path).catch(() => { });
   }
 }
 
@@ -58,7 +58,7 @@ export async function uploadOriginalImage(userId, file) {
     const metadata = await validateUploadedImageBuffer(file);
 
     const uploaded = await uploadImageBuffer({
-      buffer: file.buffer,
+      buffer: metadata.buffer,
       folder: CLOUDINARY_FOLDERS.ORIGINALS,
       userId,
       format: metadata.format,
@@ -99,22 +99,87 @@ export async function uploadOriginalImage(userId, file) {
   }
 }
 
+// export async function uploadProcessedImage({
+//   userId,
+//   originalImage,
+//   processingJob,
+//   buffer,
+// }) {
+//   const validatedMeta = await validateUploadedImageBuffer({ buffer });
+//   const uploaded = await uploadImageBuffer({
+//     buffer,
+//     folder: CLOUDINARY_FOLDERS.PROCESSED,
+//     userId,
+//     format: validatedMeta.format,
+//     accessType: 'authenticated',
+//   });
+
+//   try {
+//     const outputImage = await Image.create({
+//       user: userId,
+//       kind: 'processed',
+//       parentImage: originalImage._id,
+//       processingJob: processingJob._id,
+//       originalFileName: `processed-${processingJob.toolName}-${originalImage.originalFileName}`,
+//       storageProvider: uploaded.storageProvider,
+//       publicId: uploaded.publicId || uploaded.storageKey,
+//       storageKey: uploaded.storageKey,
+//       folder: uploaded.folder || CLOUDINARY_FOLDERS.PROCESSED,
+//       secureUrl: uploaded.secureUrl,
+//       optimizedUrl: uploaded.optimizedUrl || uploaded.secureUrl,
+//       thumbnailUrl: uploaded.thumbnailUrl || uploaded.secureUrl,
+//       resourceType: uploaded.resourceType,
+//       accessType: uploaded.accessType,
+//       metadata: {
+//         width: uploaded.width || validatedMeta.width,
+//         height: uploaded.height || validatedMeta.height,
+//         format: uploaded.format || validatedMeta.format,
+//         mimeType: validatedMeta.mimeType,
+//         sizeBytes: uploaded.bytes || validatedMeta.sizeBytes,
+//       },
+//       status: IMAGE_STATUS.ACTIVE,
+//     });
+
+//     return attachSignedUrl(outputImage);
+//   } catch (error) {
+//     await deleteImageAsset(uploaded.storageKey, uploaded.accessType);
+//     throw error;
+//   }
+// }
+
+
 export async function uploadProcessedImage({
   userId,
   originalImage,
   processingJob,
   buffer,
 }) {
+  // 1. Check whether this job already has a processed image.
+  const existingImage = await Image.findOne({
+    user: userId,
+    processingJob: processingJob._id,
+    kind: 'processed',
+  });
+
+  if (existingImage) {
+    return attachSignedUrl(existingImage);
+  }
+
+  // 2. Validate output image buffer.
   const validatedMeta = await validateUploadedImageBuffer({ buffer });
+
+  // 3. Upload output to Cloudinary.
   const uploaded = await uploadImageBuffer({
     buffer,
     folder: CLOUDINARY_FOLDERS.PROCESSED,
     userId,
     format: validatedMeta.format,
     accessType: 'authenticated',
+    processingJobId: processingJob._id,
   });
 
   try {
+    // 4. Create processed image document.
     const outputImage = await Image.create({
       user: userId,
       kind: 'processed',
@@ -142,10 +207,32 @@ export async function uploadProcessedImage({
 
     return attachSignedUrl(outputImage);
   } catch (error) {
-    await deleteImageAsset(uploaded.storageKey, uploaded.accessType);
+    // 5. Handle concurrent duplicate job attempts.
+    if (error.code === 11000) {
+      const existingImage = await Image.findOne({
+        user: userId,
+        processingJob: processingJob._id,
+        kind: 'processed',
+      });
+
+      if (existingImage) {
+        if (!uploaded.reused) {
+          await deleteImageAsset(uploaded.storageKey, uploaded.accessType);
+        }
+
+        return attachSignedUrl(existingImage);
+      }
+    }
+
+    // 6. Cleanup uploaded asset if database creation fails.
+    if (!uploaded.reused) {
+      await deleteImageAsset(uploaded.storageKey, uploaded.accessType);
+    }
+
     throw error;
   }
 }
+
 
 export async function listUserImages(userId, query = {}) {
   const { page, limit, skip, sort } = parsePagination(query);
