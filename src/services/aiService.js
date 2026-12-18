@@ -294,6 +294,15 @@ export async function invokePythonAIService({
   const timestamp = String(Math.floor(Date.now() / 1000));
   const signature = buildAIServiceSignature(requestBody, timestamp);
   const timeoutMs = Math.max(Number(modelConfig.timeoutMs || 0), env.aiService.timeoutMs);
+  const requestStartMs = Date.now();
+  const safeEndpointPath = modelConfig.endpointPath;
+
+  logger.info('Sending request to Python AI service', {
+    jobId: String(job._id),
+    toolName: job.toolName,
+    endpointPath: safeEndpointPath,
+    timeoutMs,
+  });
 
   let response;
   try {
@@ -309,6 +318,7 @@ export async function invokePythonAIService({
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (networkErr) {
+    const durationMs = Date.now() - requestStartMs;
     const isTimeout = networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError';
     const err = new Error(
       isTimeout
@@ -319,26 +329,68 @@ export async function invokePythonAIService({
     err.retryable = true;
     logger.error('Python AI service request failed', {
       jobId: String(job._id),
-      endpoint,
+      toolName: job.toolName,
+      endpointPath: safeEndpointPath,
+      durationMs,
+      errorType: networkErr?.name || 'NetworkError',
       code: err.code,
       message: err.message,
     });
     throw err;
   }
 
+  const durationMs = Date.now() - requestStartMs;
+  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
   let data = null;
-  try {
-    data = await response.json();
-  } catch {
-    data = null;
+  if (!contentType || contentType.includes('application/json')) {
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
   }
 
+  logger.info('Received response from Python AI service', {
+    jobId: String(job._id),
+    toolName: job.toolName,
+    endpointPath: safeEndpointPath,
+    statusCode: response.status,
+    durationMs,
+    contentType: contentType || 'unknown',
+  });
+
   if (!response.ok) {
-    const err = new Error(
-      data?.message || `AI service returned HTTP ${response.status}`
-    );
-    err.code = data?.code || 'AI_SERVICE_ERROR';
-    err.retryable = response.status >= 500 || response.status === 429;
+    const isBadGateway = response.status === 502;
+    const isGatewayTimeout = response.status === 504;
+    const fallbackMessage = isBadGateway
+      ? 'AI service returned HTTP 502 (worker crashed, restarted, or ran out of memory/timeout on host)'
+      : isGatewayTimeout
+        ? 'AI service returned HTTP 504 (gateway timeout during processing)'
+        : `AI service returned HTTP ${response.status}`;
+
+    const err = new Error(data?.message || fallbackMessage);
+    err.code =
+      data?.code ||
+      (isBadGateway
+        ? 'AI_SERVICE_BAD_GATEWAY'
+        : isGatewayTimeout
+          ? 'AI_PROCESSING_TIMEOUT'
+          : 'AI_SERVICE_ERROR');
+    err.upstreamStatus = response.status;
+    err.retryable =
+      typeof data?.retryable === 'boolean'
+        ? data.retryable
+        : response.status >= 500 || response.status === 429;
+    logger.error('Python AI service returned error response', {
+      jobId: String(job._id),
+      toolName: job.toolName,
+      endpointPath: safeEndpointPath,
+      statusCode: response.status,
+      durationMs,
+      code: err.code,
+      retryable: err.retryable,
+      message: err.message,
+    });
     throw err;
   }
 

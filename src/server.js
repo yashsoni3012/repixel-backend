@@ -22,6 +22,7 @@ import { ensureDefaultPlans } from './services/subscriptionService.js';
 import { ensureDefaultAIModels } from './services/aiService.js';
 import {
   initProcessingQueue,
+  recoverStaleProcessingJobs,
   shutdownProcessingQueue,
 } from './jobs/processingQueue.js';
 import {
@@ -91,6 +92,7 @@ async function startServer() {
   ]);
 
   await initProcessingQueue();
+  await recoverStaleProcessingJobs();
   startSubscriptionExpiryJob();
   startTempCleanupJob();
 

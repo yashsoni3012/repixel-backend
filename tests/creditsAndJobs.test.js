@@ -785,4 +785,100 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
       mode: 'async',
     });
   });
+
+  it('allows queue capacity checks cleanly when Redis is disabled and recovers stale jobs safely', async () => {
+    const capacity = await processingQueue.assertQueueCapacity();
+    expect(capacity.waitingCount).toBe(0);
+    expect(capacity.maxWaitingJobs).toBeGreaterThanOrEqual(1);
+
+    const expiredJob = {
+      _id: 901,
+      user: userId,
+      originalImage: 902,
+      toolName: IMAGE_TOOLS.IMAGE_UPSCALING,
+      status: JOB_STATUS.PROCESSING,
+      attempts: 3,
+      maxAttempts: 3,
+      creditsReserved: 2,
+      creditsRefunded: 0,
+      creditsConsumed: 0,
+      startedAt: new Date(Date.now() - 10 * 60 * 1000),
+      save: vi.fn().mockResolvedValue(true),
+    };
+
+    vi.spyOn(ProcessingJob, 'find').mockReturnValue({
+      limit: vi.fn().mockResolvedValue([expiredJob]),
+    });
+    vi.spyOn(Image, 'findById').mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ status: IMAGE_STATUS.ACTIVE }),
+      }),
+    });
+    const refundSpy = vi.spyOn(creditService, 'refundReservedCredits').mockResolvedValue({});
+
+    const recovery = await processingQueue.recoverStaleProcessingJobs();
+    expect(recovery).toEqual({ recovered: 0, failed: 1 });
+    expect(expiredJob.status).toBe(JOB_STATUS.FAILED);
+    expect(expiredJob.processingStage).toBe('failed');
+    expect(refundSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies HTML 502 gateway errors clearly and respects explicit retryable=false on 503 responses', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response('<html><body>502 Bad Gateway</body></html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      })
+    );
+
+    await expect(
+      invokePythonAIService({
+        job: { _id: 903, user: userId, toolName: IMAGE_TOOLS.IMAGE_UPSCALING, settings: { scale: 2 } },
+        inputImageUrl: 'https://example.com/in.jpg',
+        modelConfig: {
+          modelId: 'repixel-upscale-v1',
+          endpointPath: '/api/ai/upscale',
+          timeoutMs: 5000,
+          defaultSettings: {},
+        },
+      })
+    ).rejects.toMatchObject({
+      code: 'AI_SERVICE_BAD_GATEWAY',
+      upstreamStatus: 502,
+      retryable: true,
+    });
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 'INSUFFICIENT_MEMORY',
+          message: 'Not enough RAM to load Real-ESRGAN safely on CPU.',
+          retryable: false,
+        }),
+        {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        }
+      )
+    );
+
+    await expect(
+      invokePythonAIService({
+        job: { _id: 904, user: userId, toolName: IMAGE_TOOLS.IMAGE_UPSCALING, settings: { scale: 2 } },
+        inputImageUrl: 'https://example.com/in.jpg',
+        modelConfig: {
+          modelId: 'repixel-upscale-v1',
+          endpointPath: '/api/ai/upscale',
+          timeoutMs: 5000,
+          defaultSettings: {},
+        },
+      })
+    ).rejects.toMatchObject({
+      code: 'INSUFFICIENT_MEMORY',
+      upstreamStatus: 503,
+      retryable: false,
+    });
+  });
 });

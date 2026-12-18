@@ -44,6 +44,11 @@ const processingJobSchema = new mongoose.Schema(
       default: JOB_STATUS.QUEUED,
       index: true,
     },
+    processingStage: {
+      type: String,
+      enum: ['queued', 'downloading', 'upscaling', 'uploading', 'completed', 'failed', null],
+      default: 'queued',
+    },
     queueJobId: {
       type: String,
       default: null,
@@ -75,6 +80,14 @@ const processingJobSchema = new mongoose.Schema(
       type: Number,
       default: null,
       min: 0,
+    },
+    timings: {
+      queueWaitMs: { type: Number, default: null },
+      aiRequestMs: { type: Number, default: null },
+      outputDecodeMs: { type: Number, default: null },
+      cloudinaryUploadMs: { type: Number, default: null },
+      totalEndToEndMs: { type: Number, default: null },
+      aiBreakdown: { type: mongoose.Schema.Types.Mixed, default: null },
     },
     originalDimensions: {
       width: { type: Number, default: null },

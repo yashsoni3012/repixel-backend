@@ -153,6 +153,12 @@ const env = {
     url: process.env.REDIS_URL || '',
   },
 
+  queue: {
+    workerConcurrency: Math.min(4, Math.max(1, Math.floor(parseNumber(process.env.QUEUE_WORKER_CONCURRENCY, 1)))),
+    maxWaitingJobs: Math.max(1, Math.floor(parseNumber(process.env.QUEUE_MAX_WAITING_JOBS, 50))),
+    staleJobTimeoutMs: Math.max(60000, Math.floor(parseNumber(process.env.QUEUE_STALE_JOB_TIMEOUT_MS, 420000))),
+  },
+
   upload: {
     maxFileSizeMb: parseNumber(process.env.MAX_FILE_SIZE_MB, 15),
     maxFileSizeBytes: parseNumber(process.env.MAX_FILE_SIZE_MB, 15) * 1024 * 1024,

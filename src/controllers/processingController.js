@@ -26,6 +26,7 @@ import {
 } from '../services/creditService.js';
 import * as imageService from '../services/imageService.js';
 import {
+  assertQueueCapacity,
   cancelQueuedBullJob,
   enqueueProcessingJob,
   executeProcessingJob,
@@ -165,6 +166,10 @@ async function startProcessingJobForUser(
   }
 
   const creditCost = await getToolCreditCost(toolName, validatedSettings, modelConfig);
+
+  if (enqueue) {
+    await assertQueueCapacity();
+  }
 
   const job = await withTransaction(async (session) => {
     const [createdJob] = await ProcessingJob.create(
@@ -397,6 +402,8 @@ export const processImageWithTool = asyncHandler(async (req, res) => {
     enhancementMode,
     processingDurationMs,
     durationMs: processingDurationMs,
+    processingStage: populatedJob?.processingStage || 'completed',
+    timings: populatedJob?.timings || null,
     resolution:
       enhancedDimensions?.width && enhancedDimensions?.height
         ? `${enhancedDimensions.width} × ${enhancedDimensions.height}`
@@ -513,6 +520,8 @@ export const getJobById = asyncHandler(async (req, res) => {
   return ApiResponse.ok(res, 'Processing job fetched successfully', {
     job,
     status: job.status,
+    processingStage: job.processingStage || job.status,
+    queuePosition: job.queuePosition ?? null,
     processedImageUrl,
     outputUrl: processedImageUrl,
     originalDimensions: job.originalDimensions || null,
@@ -521,6 +530,7 @@ export const getJobById = asyncHandler(async (req, res) => {
     enhancementMode: job.enhancementMode ?? null,
     processingDurationMs: job.processingDurationMs ?? null,
     durationMs: job.processingDurationMs ?? null,
+    timings: job.timings || null,
     error: job.error?.code ? job.error : null,
   });
 });

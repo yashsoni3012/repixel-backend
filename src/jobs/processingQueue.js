@@ -1,6 +1,7 @@
 import { Queue, Worker } from 'bullmq';
 import IORedis from 'ioredis';
 import env from '../config/env.js';
+import ApiError from '../utils/ApiError.js';
 import logger from '../utils/logger.js';
 import ProcessingJob from '../models/ProcessingJob.js';
 import Image from '../models/Image.js';
@@ -21,6 +22,7 @@ function sanitizeErrorMessage(message) {
 }
 
 let redisConnection = null;
+let workerRedisConnection = null;
 let processingQueue = null;
 let processingWorker = null;
 let queueReady = false;
@@ -69,7 +71,9 @@ export async function executeProcessingJob(jobId) {
     }
 
     const startedAt = new Date();
+    const queueWaitMs = job.createdAt ? Math.max(0, startedAt.getTime() - new Date(job.createdAt).getTime()) : null;
     job.status = JOB_STATUS.PROCESSING;
+    job.processingStage = 'upscaling';
     job.startedAt = startedAt;
     job.attempts += 1;
     await job.save();
@@ -83,12 +87,15 @@ export async function executeProcessingJob(jobId) {
           ttlSeconds: 600,
         }) || originalImage.secureUrl;
 
+      const aiStartMs = Date.now();
       const aiResult = await invokePythonAIService({
         job,
         inputImageUrl: signedInputUrl,
         modelConfig,
       });
+      const aiRequestMs = Date.now() - aiStartMs;
 
+      const decodeStartMs = Date.now();
       let outputBuffer;
       if (aiResult.outputBase64) {
         outputBuffer = Buffer.from(aiResult.outputBase64, 'base64');
@@ -104,13 +111,19 @@ export async function executeProcessingJob(jobId) {
         }
         outputBuffer = Buffer.from(await downloadRes.arrayBuffer());
       }
+      const outputDecodeMs = Date.now() - decodeStartMs;
 
+      job.processingStage = 'uploading';
+      await job.save();
+
+      const uploadStartMs = Date.now();
       const outputImage = await uploadProcessedImage({
         userId: job.user,
         originalImage,
         processingJob: job,
         buffer: outputBuffer,
       });
+      const cloudinaryUploadMs = Date.now() - uploadStartMs;
 
       const outputImageId = outputImage?._id ?? outputImage?.id;
 
@@ -129,13 +142,34 @@ export async function executeProcessingJob(jobId) {
       });
 
       const completedAt = new Date();
+      const totalEndToEndMs = completedAt.getTime() - startedAt.getTime();
       job.status = JOB_STATUS.COMPLETED;
+      job.processingStage = 'completed';
       job.outputImage = outputImageId;
       job.completedAt = completedAt;
       job.processingDurationMs =
         typeof aiResult.processingDurationMs === 'number'
           ? Math.round(aiResult.processingDurationMs)
-          : completedAt.getTime() - startedAt.getTime();
+          : totalEndToEndMs;
+      job.timings = {
+        queueWaitMs,
+        aiRequestMs,
+        outputDecodeMs,
+        cloudinaryUploadMs,
+        totalEndToEndMs,
+        aiBreakdown: aiResult.timings || null,
+      };
+      logger.info('Processing job timings recorded', {
+        jobId: jobKey,
+        toolName: job.toolName,
+        queueWaitMs,
+        aiRequestMs,
+        outputDecodeMs,
+        cloudinaryUploadMs,
+        totalEndToEndMs,
+        tileCount: aiResult.tileCount ?? null,
+        tileSize: aiResult.tileSize ?? null,
+      });
       if (aiResult.originalDimensions?.width && aiResult.originalDimensions?.height) {
         job.originalDimensions = {
           width: Number(aiResult.originalDimensions.width),
@@ -173,6 +207,7 @@ export async function executeProcessingJob(jobId) {
       const canRetry = Boolean(err.retryable) && job.attempts < job.maxAttempts && isQueueReady();
       if (canRetry) {
         job.status = JOB_STATUS.QUEUED;
+        job.processingStage = 'queued';
         job.error = {
           code: err.code || 'AI_PROCESSING_ERROR',
           message: safeMessage,
@@ -241,6 +276,7 @@ export async function markJobFailedAndRefund(job, errorInfo) {
   const completedAt = new Date();
 
   job.status = JOB_STATUS.FAILED;
+  job.processingStage = 'failed';
   job.completedAt = completedAt;
 
   if (job.startedAt) {
@@ -325,14 +361,27 @@ export async function initProcessingQueue() {
       logger.warn('BullMQ queue error', { message: err?.message });
     });
 
+    // Separate connection for blocking Worker commands so Queue operations never stall.
+    workerRedisConnection = redisConnection.duplicate();
+    workerRedisConnection.on('error', (err) => {
+      if (queueReady) {
+        logger.warn('BullMQ worker Redis error', { message: err?.message });
+      }
+    });
+    await workerRedisConnection.connect();
+
     processingWorker = new Worker(
       QUEUE_NAME,
       async (bullJob) => {
         await executeProcessingJob(bullJob.data.processingJobId);
       },
       {
-        connection: redisConnection,
-        concurrency: 1,
+        connection: workerRedisConnection,
+        concurrency: env.queue.workerConcurrency,
+        // Generous lock/stall window for CPU Real-ESRGAN jobs so BullMQ does not duplicate-deliver.
+        lockDuration: 120000,
+        stalledInterval: 60000,
+        maxStalledCount: 2,
       }
     );
 
@@ -356,12 +405,81 @@ export async function initProcessingQueue() {
     logger.warn('Redis connection failed; falling back to non-blocking async job dispatch', {
       message: error.message,
     });
+    if (workerRedisConnection) {
+      workerRedisConnection.disconnect();
+      workerRedisConnection = null;
+    }
     if (redisConnection) {
       redisConnection.disconnect();
       redisConnection = null;
     }
     return false;
   }
+}
+
+export async function assertQueueCapacity() {
+  if (!isQueueReady()) {
+    return { waitingCount: 0, maxWaitingJobs: env.queue.maxWaitingJobs };
+  }
+  const waitingCount = await processingQueue.getWaitingCount();
+  if (waitingCount >= env.queue.maxWaitingJobs) {
+    const err = ApiError.serviceUnavailable(
+      'The processing queue is currently at capacity. Please try again in a moment.',
+      [{ field: 'queue', message: `Queue limit reached (${waitingCount}/${env.queue.maxWaitingJobs})` }]
+    );
+    err.code = 'QUEUE_OVERLOADED';
+    throw err;
+  }
+  return { waitingCount, maxWaitingJobs: env.queue.maxWaitingJobs };
+}
+
+export async function recoverStaleProcessingJobs() {
+  const cutoff = new Date(Date.now() - env.queue.staleJobTimeoutMs);
+  let recovered = 0;
+  let failed = 0;
+
+  try {
+    const staleJobs = await ProcessingJob.find({
+      status: JOB_STATUS.PROCESSING,
+      startedAt: { $lt: cutoff },
+    }).limit(25);
+
+    for (const job of staleJobs) {
+      const originalImage = await Image.findById(job.originalImage).select('status').lean();
+      if (!originalImage || originalImage.status !== IMAGE_STATUS.ACTIVE) {
+        await markJobFailedAndRefund(job, {
+          code: 'WORKER_RESTART_EXPIRED',
+          message: 'Processing was interrupted and the original image is no longer available. Reserved credits have been refunded.',
+          retryable: false,
+        });
+        failed += 1;
+        continue;
+      }
+
+      if (job.attempts < job.maxAttempts) {
+        job.status = JOB_STATUS.QUEUED;
+        job.processingStage = 'queued';
+        await job.save();
+        await enqueueProcessingJob(job, 0);
+        recovered += 1;
+      } else {
+        await markJobFailedAndRefund(job, {
+          code: 'WORKER_RESTART_MAX_ATTEMPTS',
+          message: 'Processing was interrupted repeatedly after a server restart. Reserved credits have been refunded.',
+          retryable: false,
+        });
+        failed += 1;
+      }
+    }
+
+    if (recovered > 0 || failed > 0) {
+      logger.warn('Recovered stale processing jobs after startup', { recovered, failed });
+    }
+  } catch (err) {
+    logger.warn('Stale job recovery skipped due to error', { message: err?.message });
+  }
+
+  return { recovered, failed };
 }
 
 export function buildBullJobId(processingJobId) {
@@ -438,6 +556,10 @@ export async function shutdownProcessingQueue() {
   if (processingQueue) {
     await processingQueue.close();
     processingQueue = null;
+  }
+  if (workerRedisConnection) {
+    await workerRedisConnection.quit().catch(() => workerRedisConnection.disconnect());
+    workerRedisConnection = null;
   }
   if (redisConnection) {
     await redisConnection.quit();
