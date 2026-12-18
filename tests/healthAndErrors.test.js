@@ -125,9 +125,18 @@ describe('Health, Security & Error Handling', () => {
     expect(rootRes.body.data.userApis.dashboard).toBe(
       'GET http://localhost:5000/api/v1/user/dashboard'
     );
-    expect(rootRes.body.data.imageApis.processEnhance).toBe(
-      'POST http://localhost:5000/api/v1/images/process/enhance'
+    expect(rootRes.body.data.imageApis.processUpscale).toBe(
+      'POST http://localhost:5000/api/v1/images/process/upscale'
     );
+    expect(rootRes.body.data.imageApis.processColorEnhance).toBe(
+      'POST http://localhost:5000/api/v1/images/process/color-enhance'
+    );
+    expect(rootRes.body.data.imageApis.processRestore).toBe(
+      'POST http://localhost:5000/api/v1/images/process/restore'
+    );
+    expect(rootRes.body.data.imageApis.processEnhance).toBeUndefined();
+    expect(rootRes.body.data.imageApis.processFace).toBeUndefined();
+    expect(rootRes.body.data.imageApis.processRemoveBg).toBeUndefined();
     expect(rootRes.body.data.adminAuthApis.login).toBe(
       'POST http://localhost:5000/api/v1/admin/auth/login'
     );
@@ -208,31 +217,42 @@ describe('Health, Security & Error Handling', () => {
 
   it('GET /api/v1/tools returns paginated items without duplicating a second tools array', async () => {
     vi.spyOn(AIModel, 'updateOne').mockResolvedValue({});
-    vi.spyOn(AIModel, 'countDocuments').mockResolvedValue(2);
+    vi.spyOn(AIModel, 'updateMany').mockResolvedValue({});
+    vi.spyOn(AIModel, 'countDocuments').mockResolvedValue(3);
     vi.spyOn(AIModel, 'find').mockReturnValue({
       sort: vi.fn().mockReturnValue({
         skip: vi.fn().mockReturnValue({
           limit: vi.fn().mockReturnValue({
             lean: vi.fn().mockResolvedValue([
               {
-                _id: 2,
-                modelId: 'repixel-upscale-v2',
-                tool: 'image_upscaling',
-                name: 'RePixel Upscale v2',
-                version: '2.0.0',
+                _id: 3,
+                modelId: 'repixel-restore-scratch-v1',
+                tool: 'old_photo_restoration',
+                name: 'Old Photo Restoration',
+                version: '1.2.0',
                 enabled: true,
                 maxResolution: { width: 4096, height: 4096 },
-                defaultSettings: { scale: 2 },
+                defaultSettings: { scratchRemoval: true, strength: 75, colorize: false },
+              },
+              {
+                _id: 2,
+                modelId: 'repixel-color-enhance-v1',
+                tool: 'color_enhancement',
+                name: 'Color Enhancement',
+                version: '1.0.0',
+                enabled: true,
+                maxResolution: { width: 4096, height: 4096 },
+                defaultSettings: { profile: 'natural', strength: 65, autoWhiteBalance: true },
               },
               {
                 _id: 1,
-                modelId: 'repixel-enhance-v2',
-                tool: 'image_enhancement',
-                name: 'RePixel Enhance v2',
-                version: '2.0.0',
+                modelId: 'repixel-upscale-realesrgan',
+                tool: 'image_upscaling',
+                name: 'Image Upscaler',
+                version: '1.4.0',
                 enabled: true,
                 maxResolution: { width: 4096, height: 4096 },
-                defaultSettings: { denoiseStrength: 0.4 },
+                defaultSettings: { scale: 2, preserveGrain: false },
               },
             ]),
           }),
@@ -248,10 +268,15 @@ describe('Health, Security & Error Handling', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data.items).toHaveLength(2);
-    expect(res.body.data.items.map((t) => t.id)).toEqual([2, 1]);
+    expect(res.body.data.items).toHaveLength(3);
+    expect(res.body.data.items.map((t) => t.id)).toEqual([3, 2, 1]);
+    expect(res.body.data.items.map((t) => t.tool)).toEqual([
+      'old_photo_restoration',
+      'color_enhancement',
+      'image_upscaling',
+    ]);
     expect(res.body.data.tools).toBeUndefined();
-    expect(res.body.data.pagination).toMatchObject({ total: 2, page: 1, limit: 20 });
+    expect(res.body.data.pagination).toMatchObject({ total: 3, page: 1, limit: 20 });
   });
 
   it('sanitizeMongoUri encodes unescaped @ characters inside MongoDB password', () => {

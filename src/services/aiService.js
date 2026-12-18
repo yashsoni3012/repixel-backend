@@ -5,6 +5,11 @@ import AIModel from '../models/AIModel.js';
 import {
   AI_ENDPOINT_CATALOG,
   DEFAULT_AI_MODELS,
+  IMAGE_TOOL_LIST,
+  REMOVED_AI_ENDPOINTS,
+  REMOVED_IMAGE_TOOLS,
+  isAllowedTool,
+  isRemovedTool,
   normalizeToolIdentifier,
   normalizeToolName,
 } from '../constants/imageTools.js';
@@ -21,6 +26,7 @@ export async function ensureDefaultAIModels() {
           modelId: model.id,
           name: model.name,
           tool: model.tool,
+          description: model.description || '',
           version: model.version,
           enabled: model.enabled,
           endpointPath: model.endpointPath,
@@ -33,9 +39,25 @@ export async function ensureDefaultAIModels() {
       { upsert: true }
     );
   }
+
+  // Safely disable any legacy models for removed tools without deleting historical records
+  await AIModel.updateMany?.(
+    {
+      $or: [
+        { tool: { $in: REMOVED_IMAGE_TOOLS } },
+        { endpointPath: { $in: REMOVED_AI_ENDPOINTS } },
+      ],
+      enabled: true,
+    },
+    { $set: { enabled: false } }
+  );
 }
 
 export async function resolveToolNameFromDB(rawTool) {
+  if (isRemovedTool(rawTool)) {
+    return null;
+  }
+
   const mapped = normalizeToolName(rawTool);
   if (mapped) {
     return mapped;
@@ -49,7 +71,11 @@ export async function resolveToolNameFromDB(rawTool) {
     $or: [{ tool: raw }, { tool: snake }, { modelId: raw }, { aliases: raw }],
   }).lean();
 
-  return model ? model.tool : null;
+  if (!model || isRemovedTool(model.tool) || !isAllowedTool(model.tool)) {
+    return null;
+  }
+
+  return model.tool;
 }
 
 export async function getAvailableAIEndpoints(timeoutMs = 2000) {
@@ -81,9 +107,9 @@ export async function getAvailableAIEndpoints(timeoutMs = 2000) {
   }
 
   const liveSet = new Set(livePaths);
-  const allPaths = [...new Set([...AI_ENDPOINT_CATALOG.map((e) => e.endpointPath), ...livePaths])];
+  const allowedPaths = AI_ENDPOINT_CATALOG.map((e) => e.endpointPath);
 
-  const endpoints = allPaths.map((endpointPath) => {
+  const endpoints = allowedPaths.map((endpointPath) => {
     const meta = catalogByPath.get(endpointPath);
     return {
       endpointPath,
@@ -106,9 +132,15 @@ export async function getAvailableAIEndpoints(timeoutMs = 2000) {
 
 export async function assertSupportedAIEndpoint(endpointPath) {
   const normalized = String(endpointPath || '').trim();
+  const allowedPaths = new Set(AI_ENDPOINT_CATALOG.map((entry) => entry.endpointPath));
   if (!/^\/api\/ai\/[a-z0-9-]+$/.test(normalized)) {
     throw ApiError.badRequest(
       'Invalid endpointPath. Expected format: /api/ai/<tool-endpoint>'
+    );
+  }
+  if (!allowedPaths.has(normalized)) {
+    throw ApiError.badRequest(
+      `Unsupported or removed AI endpoint "${normalized}". Allowed endpoints: ${[...allowedPaths].join(', ')}`
     );
   }
 
@@ -116,6 +148,10 @@ export async function assertSupportedAIEndpoint(endpointPath) {
 }
 
 export async function getModelForTool(toolName) {
+  if (isRemovedTool(toolName) || !IMAGE_TOOL_LIST.includes(toolName)) {
+    throw ApiError.badRequest(`AI tool "${toolName}" is not available or has been removed`);
+  }
+
   let model = await AIModel.findOne({ tool: toolName }).lean();
   if (!model) {
     const fallback = DEFAULT_AI_MODELS[toolName];
@@ -257,7 +293,7 @@ export async function invokePythonAIService({
 
   const timestamp = String(Math.floor(Date.now() / 1000));
   const signature = buildAIServiceSignature(requestBody, timestamp);
-  const timeoutMs = modelConfig.timeoutMs || env.aiService.timeoutMs;
+  const timeoutMs = Math.max(Number(modelConfig.timeoutMs || 0), env.aiService.timeoutMs);
 
   let response;
   try {

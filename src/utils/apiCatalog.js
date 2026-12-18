@@ -55,11 +55,9 @@ export function buildApiCatalog(req) {
     },
     imageApis: {
       upload: `POST ${u('/images/upload')}`,
-      processEnhance: `POST ${u('/images/process/enhance')}`,
       processUpscale: `POST ${u('/images/process/upscale')}`,
+      processColorEnhance: `POST ${u('/images/process/color-enhance')}`,
       processRestore: `POST ${u('/images/process/restore')}`,
-      processFace: `POST ${u('/images/process/face')}`,
-      processRemoveBg: `POST ${u('/images/process/remove-bg')}`,
       listImages: `GET ${u('/images')}`,
       getImageById: `GET ${u('/images/:id')}`,
       downloadImage: `GET ${u('/images/:id/download')}`,

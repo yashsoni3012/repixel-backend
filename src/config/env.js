@@ -141,7 +141,12 @@ const env = {
   aiService: {
     url: (process.env.AI_SERVICE_URL || 'http://localhost:8000').replace(/\/+$/, ''),
     secret: process.env.AI_SERVICE_SECRET || '',
-    timeoutMs: parseNumber(process.env.AI_REQUEST_TIMEOUT_MS, 120000),
+    timeoutMs: parseNumber(process.env.AI_REQUEST_TIMEOUT_MS, 180000),
+  },
+
+  tempStorage: {
+    ttlMinutes: parseNumber(process.env.TEMP_STORAGE_TTL_MINUTES, 60),
+    cleanupIntervalMinutes: parseNumber(process.env.TEMP_CLEANUP_INTERVAL_MINUTES, 15),
   },
 
   redis: {
@@ -153,6 +158,8 @@ const env = {
     maxFileSizeBytes: parseNumber(process.env.MAX_FILE_SIZE_MB, 15) * 1024 * 1024,
     maxWidth: parseNumber(process.env.MAX_IMAGE_WIDTH, 8000),
     maxHeight: parseNumber(process.env.MAX_IMAGE_HEIGHT, 8000),
+    maxUpscaleWidth: parseNumber(process.env.MAX_UPSCALE_INPUT_WIDTH, 4096),
+    maxUpscaleHeight: parseNumber(process.env.MAX_UPSCALE_INPUT_HEIGHT, 4096),
     minWidth: parseNumber(process.env.MIN_IMAGE_WIDTH, 16),
     minHeight: parseNumber(process.env.MIN_IMAGE_HEIGHT, 16),
   },

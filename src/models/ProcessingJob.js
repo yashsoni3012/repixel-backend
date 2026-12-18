@@ -76,6 +76,22 @@ const processingJobSchema = new mongoose.Schema(
       default: null,
       min: 0,
     },
+    originalDimensions: {
+      width: { type: Number, default: null },
+      height: { type: Number, default: null },
+    },
+    enhancedDimensions: {
+      width: { type: Number, default: null },
+      height: { type: Number, default: null },
+    },
+    upscaleFactor: {
+      type: Number,
+      default: null,
+    },
+    enhancementMode: {
+      type: String,
+      default: null,
+    },
     error: {
       code: { type: String, default: null },
       message: { type: String, default: null },

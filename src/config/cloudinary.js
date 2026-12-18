@@ -3,6 +3,7 @@ import env from './env.js';
 
 export const CLOUDINARY_FOLDERS = Object.freeze({
   ORIGINALS: 'repixel/originals',
+  TEMP: 'repixel/temp',
   PROCESSED: 'repixel/processed',
   THUMBNAILS: 'repixel/thumbnails',
 });

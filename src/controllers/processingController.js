@@ -8,6 +8,7 @@ import ApiError from '../utils/ApiError.js';
 import ApiResponse from '../utils/ApiResponse.js';
 import asyncHandler from '../utils/asyncHandler.js';
 import { IMAGE_STATUS, JOB_STATUS } from '../constants/jobStatus.js';
+import { IMAGE_TOOLS, IMAGE_TOOL_LIST, isRemovedTool } from '../constants/imageTools.js';
 import { withTransaction } from '../config/db.js';
 import { buildPaginatedResult, parsePagination } from '../utils/pagination.js';
 import {
@@ -69,6 +70,46 @@ function parseToolSettings(body = {}) {
   return base;
 }
 
+function validateUpscaleSettings(toolName, settings = {}) {
+  if (toolName !== IMAGE_TOOLS.IMAGE_UPSCALING) {
+    return settings;
+  }
+  const rawScale = settings.scale ?? settings.upscaleFactor ?? 2;
+  const parsedScale = Number(rawScale);
+  if (parsedScale !== 2 && parsedScale !== 4) {
+    throw ApiError.badRequest('Invalid upscale factor. Supported values are 2 and 4.');
+  }
+  return {
+    ...settings,
+    scale: parsedScale,
+    upscaleFactor: parsedScale,
+  };
+}
+
+const COLOR_ENHANCE_MODES = new Set(['natural', 'vibrant', 'auto']);
+
+function validateColorEnhanceSettings(toolName, settings = {}) {
+  if (toolName !== IMAGE_TOOLS.COLOR_ENHANCEMENT) {
+    return settings;
+  }
+  const rawMode = settings.mode ?? settings.enhancementMode ?? settings.profile ?? 'auto';
+  const mode = String(rawMode).trim().toLowerCase();
+  if (!COLOR_ENHANCE_MODES.has(mode)) {
+    throw ApiError.badRequest(
+      'Invalid enhancement mode. Supported values are: natural, vibrant, auto.'
+    );
+  }
+  return {
+    ...settings,
+    mode,
+    enhancementMode: mode,
+  };
+}
+
+function validateToolSettings(toolName, settings = {}) {
+  return validateColorEnhanceSettings(toolName, validateUpscaleSettings(toolName, settings));
+}
+
 async function startProcessingJobForUser(
   { userId, imageId, toolName, settings },
   { enqueue = true } = {}
@@ -87,13 +128,23 @@ async function startProcessingJobForUser(
   }
 
   const modelConfig = await getModelForTool(toolName);
+  const validatedSettings = validateToolSettings(toolName, settings);
+
+  const maxAllowedWidth =
+    toolName === IMAGE_TOOLS.IMAGE_UPSCALING
+      ? Math.min(modelConfig.maxResolution?.width || env.upload.maxUpscaleWidth, env.upload.maxUpscaleWidth)
+      : modelConfig.maxResolution?.width || 8000;
+  const maxAllowedHeight =
+    toolName === IMAGE_TOOLS.IMAGE_UPSCALING
+      ? Math.min(modelConfig.maxResolution?.height || env.upload.maxUpscaleHeight, env.upload.maxUpscaleHeight)
+      : modelConfig.maxResolution?.height || 8000;
 
   if (
-    originalImage.metadata.width > (modelConfig.maxResolution?.width || 8000) ||
-    originalImage.metadata.height > (modelConfig.maxResolution?.height || 8000)
+    originalImage.metadata.width > maxAllowedWidth ||
+    originalImage.metadata.height > maxAllowedHeight
   ) {
     throw ApiError.badRequest(
-      `Image resolution exceeds limit for ${modelConfig.name}`
+      `Image resolution (${originalImage.metadata.width}x${originalImage.metadata.height}) exceeds limit (${maxAllowedWidth}x${maxAllowedHeight}) for ${modelConfig.name}`
     );
   }
 
@@ -113,7 +164,7 @@ async function startProcessingJobForUser(
     );
   }
 
-  const creditCost = await getToolCreditCost(toolName, settings, modelConfig);
+  const creditCost = await getToolCreditCost(toolName, validatedSettings, modelConfig);
 
   const job = await withTransaction(async (session) => {
     const [createdJob] = await ProcessingJob.create(
@@ -125,8 +176,19 @@ async function startProcessingJobForUser(
           modelName: modelConfig.modelId,
           settings: {
             ...(modelConfig.defaultSettings || {}),
-            ...(settings || {}),
+            ...(validatedSettings || {}),
           },
+          originalDimensions:
+            originalImage.metadata?.width && originalImage.metadata?.height
+              ? {
+                  width: originalImage.metadata.width,
+                  height: originalImage.metadata.height,
+                }
+              : undefined,
+          upscaleFactor:
+            toolName === IMAGE_TOOLS.IMAGE_UPSCALING ? validatedSettings.scale : null,
+          enhancementMode:
+            toolName === IMAGE_TOOLS.COLOR_ENHANCEMENT ? validatedSettings.mode : null,
           status: JOB_STATUS.QUEUED,
           creditsReserved: creditCost,
         },
@@ -166,7 +228,7 @@ async function startProcessingJobForUser(
 export const listAvailableTools = asyncHandler(async (req, res) => {
   await ensureDefaultAIModels();
   const { page, limit, skip, sort } = parsePagination(req.query);
-  const filter = { enabled: true };
+  const filter = { enabled: true, tool: { $in: IMAGE_TOOL_LIST } };
   const [models, total] = await Promise.all([
     AIModel.find(filter).sort(sort).skip(skip).limit(limit).lean(),
     AIModel.countDocuments(filter),
@@ -191,6 +253,9 @@ export const listAvailableTools = asyncHandler(async (req, res) => {
 
 export const createProcessingJob = asyncHandler(async (req, res) => {
   const { imageId, toolName: rawToolName, settings } = req.body;
+  if (isRemovedTool(rawToolName)) {
+    throw ApiError.badRequest(`AI tool "${rawToolName}" has been removed and is no longer available.`);
+  }
   const toolName = await resolveToolNameFromDB(rawToolName);
   if (!toolName) {
     throw ApiError.badRequest(`Unsupported AI tool: ${rawToolName}`);
@@ -209,12 +274,15 @@ export const createProcessingJob = asyncHandler(async (req, res) => {
 });
 
 export const processImageWithTool = asyncHandler(async (req, res) => {
+  if (isRemovedTool(req.params.tool)) {
+    throw ApiError.badRequest(`AI tool "${req.params.tool}" has been removed and is no longer available.`);
+  }
   const toolName = await resolveToolNameFromDB(req.params.tool);
   if (!toolName) {
     throw ApiError.badRequest(`Unsupported AI tool: ${req.params.tool}`);
   }
 
-  const settings = parseToolSettings(req.body);
+  const settings = validateToolSettings(toolName, parseToolSettings(req.body));
   const shouldRunSync = env.isTest
     ? req.query.wait === 'true'
     : req.query.async !== 'true';
@@ -227,7 +295,7 @@ export const processImageWithTool = asyncHandler(async (req, res) => {
   let uploadedImage = null;
 
   if (req.file) {
-    // Check model availability and user credit balance before uploading to cloud storage
+    // Check model availability and user credit balance before uploading to temporary cloud storage
     const modelConfig = await getModelForTool(toolName);
     const creditCost = await getToolCreditCost(toolName, settings, modelConfig);
     const summary = await getUserCreditSummary(req.user._id);
@@ -235,7 +303,9 @@ export const processImageWithTool = asyncHandler(async (req, res) => {
       throw buildInsufficientCreditsError(creditCost, summary.availableCredits);
     }
 
-    uploadedImage = await imageService.uploadOriginalImage(req.user._id, req.file);
+    uploadedImage = await imageService.uploadOriginalImage(req.user._id, req.file, {
+      temporary: true,
+    });
     targetImageId = uploadedImage._id ?? uploadedImage.id;
   } else {
     const parsedImageId = Number(targetImageId);
@@ -293,13 +363,44 @@ export const processImageWithTool = asyncHandler(async (req, res) => {
     );
   }
 
+  const originalDimensions =
+    populatedJob?.originalDimensions?.width && populatedJob?.originalDimensions?.height
+      ? populatedJob.originalDimensions
+      : originalImage?.metadata?.width && originalImage?.metadata?.height
+        ? { width: originalImage.metadata.width, height: originalImage.metadata.height }
+        : null;
+  const enhancedDimensions =
+    populatedJob?.enhancedDimensions?.width && populatedJob?.enhancedDimensions?.height
+      ? populatedJob.enhancedDimensions
+      : outputImg?.metadata?.width && outputImg?.metadata?.height
+        ? { width: outputImg.metadata.width, height: outputImg.metadata.height }
+        : null;
+  const upscaleFactor =
+    populatedJob?.upscaleFactor ??
+    (toolName === IMAGE_TOOLS.IMAGE_UPSCALING ? settings.scale : null);
+  const enhancementMode =
+    populatedJob?.enhancementMode ??
+    (toolName === IMAGE_TOOLS.COLOR_ENHANCEMENT ? settings.mode : null);
+  const processingDurationMs = populatedJob?.processingDurationMs ?? null;
+
   return ApiResponse.created(res, 'Image processed successfully', {
     job: populatedJob,
+    status: populatedJob?.status || JOB_STATUS.COMPLETED,
     image: uploadedImage || populatedJob?.originalImage || originalImage,
     outputImage: outputImg,
     processedImageUrl,
     outputUrl: processedImageUrl,
     resultUrl: processedImageUrl,
+    originalDimensions,
+    enhancedDimensions,
+    upscaleFactor,
+    enhancementMode,
+    processingDurationMs,
+    durationMs: processingDurationMs,
+    resolution:
+      enhancedDimensions?.width && enhancedDimensions?.height
+        ? `${enhancedDimensions.width} × ${enhancedDimensions.height}`
+        : null,
     queueMode: 'sync',
   });
 });
@@ -411,8 +512,16 @@ export const getJobById = asyncHandler(async (req, res) => {
 
   return ApiResponse.ok(res, 'Processing job fetched successfully', {
     job,
+    status: job.status,
     processedImageUrl,
     outputUrl: processedImageUrl,
+    originalDimensions: job.originalDimensions || null,
+    enhancedDimensions: job.enhancedDimensions || null,
+    upscaleFactor: job.upscaleFactor ?? null,
+    enhancementMode: job.enhancementMode ?? null,
+    processingDurationMs: job.processingDurationMs ?? null,
+    durationMs: job.processingDurationMs ?? null,
+    error: job.error?.code ? job.error : null,
   });
 });
 
@@ -449,6 +558,7 @@ export const cancelJob = asyncHandler(async (req, res) => {
   }
 
   await job.save();
+  await imageService.deleteTemporaryOriginalImage?.(job.originalImage).catch(() => {});
   return ApiResponse.ok(res, 'Processing job cancelled and credits refunded', { job });
 });
 
@@ -464,6 +574,12 @@ export const retryJob = asyncHandler(async (req, res) => {
 
   if (oldJob.status !== JOB_STATUS.FAILED) {
     throw ApiError.badRequest('Only failed jobs can be retried');
+  }
+
+  if (isRemovedTool(oldJob.toolName) || !IMAGE_TOOL_LIST.includes(oldJob.toolName)) {
+    throw ApiError.badRequest(
+      `Cannot retry job for removed or unavailable AI tool "${oldJob.toolName}".`
+    );
   }
 
   const creditCost = await getToolCreditCost(oldJob.toolName, oldJob.settings);

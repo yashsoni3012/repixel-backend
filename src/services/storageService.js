@@ -126,7 +126,14 @@ export async function uploadImageBuffer({
       }
     } catch (error) {
       // Only continue uploading if the asset genuinely does not exist.
-      if (error.http_code !== 404) {
+      // Cloudinary Node SDK v2 nests HTTP error details under error.error.
+      const httpCode = error?.http_code ?? error?.error?.http_code;
+      if (Number(httpCode) !== 404) {
+        logger.error('Failed to verify existing Cloudinary asset', {
+          publicId,
+          httpCode: httpCode ?? null,
+          message: error?.error?.message || error?.message || 'Unknown verification error',
+        });
         throw ApiError.serviceUnavailable(
           'Unable to verify existing Cloudinary asset'
         );

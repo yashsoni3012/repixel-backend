@@ -28,6 +28,10 @@ import {
   startSubscriptionExpiryJob,
   stopSubscriptionExpiryJob,
 } from './jobs/subscriptionExpiry.js';
+import {
+  startTempCleanupJob,
+  stopTempCleanupJob,
+} from './jobs/tempCleanup.js';
 
 let server = null;
 
@@ -88,6 +92,7 @@ async function startServer() {
 
   await initProcessingQueue();
   startSubscriptionExpiryJob();
+  startTempCleanupJob();
 
   server = app.listen(env.port, () => {
     logger.info(`RePixel API server listening on port ${env.port}`, {
@@ -100,6 +105,7 @@ async function startServer() {
 async function gracefulShutdown(signal) {
   logger.info(`Received ${signal}; shutting down gracefully`);
   stopSubscriptionExpiryJob();
+  stopTempCleanupJob();
 
   if (server) {
     await new Promise((resolve) => server.close(resolve));

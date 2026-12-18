@@ -7,10 +7,18 @@ import Image from '../models/Image.js';
 import { JOB_STATUS, IMAGE_STATUS } from '../constants/jobStatus.js';
 import { getModelForTool, invokePythonAIService } from '../services/aiService.js';
 import { generateSignedImageUrl } from '../services/storageService.js';
-import { uploadProcessedImage } from '../services/imageService.js';
+import { deleteTemporaryOriginalImage, uploadProcessedImage } from '../services/imageService.js';
 import { finalizeReservedCredits, refundReservedCredits } from '../services/creditService.js';
 
 const QUEUE_NAME = 'repixel-ai-processing';
+const activeJobsInProcess = new Set();
+
+function sanitizeErrorMessage(message) {
+  return String(message || 'AI processing failed')
+    .replace(/[A-Za-z]:\\[^\s'"]+/g, '[path]')
+    .replace(/\/(?:home|usr|var|tmp|opt|root|Users)\/[^\s'"]+/g, '[path]')
+    .trim();
+}
 
 let redisConnection = null;
 let processingQueue = null;
@@ -29,117 +37,170 @@ export function getRedisStatus() {
 }
 
 export async function executeProcessingJob(jobId) {
-  const job = await ProcessingJob.findById(jobId);
-  if (!job) {
-    return null;
+  const jobKey = String(jobId);
+  if (activeJobsInProcess.has(jobKey)) {
+    logger.warn('Duplicate job execution prevented', { jobId: jobKey });
+    return ProcessingJob.findById(jobId);
   }
-
-  if (job.status === JOB_STATUS.CANCELLED || job.status === JOB_STATUS.COMPLETED) {
-    return job;
-  }
-
-  const originalImage = await Image.findById(job.originalImage);
-  if (!originalImage || originalImage.status !== IMAGE_STATUS.ACTIVE) {
-    await markJobFailedAndRefund(job, {
-      code: 'ORIGINAL_IMAGE_UNAVAILABLE',
-      message: 'Original image is no longer active or available',
-      retryable: false,
-    });
-    return ProcessingJob.findById(job._id);
-  }
-
-  const startedAt = new Date();
-  job.status = JOB_STATUS.PROCESSING;
-  job.startedAt = startedAt;
-  job.attempts += 1;
-  await job.save();
+  activeJobsInProcess.add(jobKey);
 
   try {
-    const modelConfig = await getModelForTool(job.toolName);
-    const signedInputUrl =
-      generateSignedImageUrl(originalImage.storageKey, {
-        format: originalImage.metadata?.format || 'png',
-        accessType: originalImage.accessType || 'authenticated',
-        ttlSeconds: 600,
-      }) || originalImage.secureUrl;
+    const job = await ProcessingJob.findById(jobId);
+    if (!job) {
+      return null;
+    }
 
-    const aiResult = await invokePythonAIService({
-      job,
-      inputImageUrl: signedInputUrl,
-      modelConfig,
-    });
+    if (
+      job.status === JOB_STATUS.CANCELLED ||
+      job.status === JOB_STATUS.COMPLETED ||
+      job.status === JOB_STATUS.PROCESSING
+    ) {
+      return job;
+    }
 
-    let outputBuffer;
-    if (aiResult.outputBase64) {
-      outputBuffer = Buffer.from(aiResult.outputBase64, 'base64');
-    } else {
-      const downloadRes = await fetch(aiResult.outputUrl, {
-        signal: AbortSignal.timeout(30000),
+    const originalImage = await Image.findById(job.originalImage);
+    if (!originalImage || originalImage.status !== IMAGE_STATUS.ACTIVE) {
+      await markJobFailedAndRefund(job, {
+        code: 'ORIGINAL_IMAGE_UNAVAILABLE',
+        message: 'Original image is no longer active or available',
+        retryable: false,
       });
-      if (!downloadRes.ok) {
-        const err = new Error('Failed to fetch AI output image from result URL');
-        err.code = 'AI_OUTPUT_FETCH_FAILED';
-        err.retryable = true;
-        throw err;
-      }
-      outputBuffer = Buffer.from(await downloadRes.arrayBuffer());
+      return ProcessingJob.findById(job._id);
     }
 
-    const outputImage = await uploadProcessedImage({
-      userId: job.user,
-      originalImage,
-      processingJob: job,
-      buffer: outputBuffer,
-    });
-
-
-
-    const outputImageId = outputImage?._id ?? outputImage?.id;
-
-    if (!outputImageId) {
-      const err = new Error('Processed image saved without a valid image ID');
-      err.code = 'OUTPUT_IMAGE_ID_MISSING';
-      err.retryable = false;
-      throw err;
-    }
-
-    await finalizeReservedCredits({
-      userId: job.user,
-      amount: job.creditsReserved,
-      jobId: job._id,
-      description: `Credits consumed for ${job.toolName} job`,
-    });
-
-    const completedAt = new Date();
-    job.status = JOB_STATUS.COMPLETED;
-    job.outputImage = outputImageId;
-    job.completedAt = completedAt;
-    job.processingDurationMs = completedAt.getTime() - startedAt.getTime();
-    job.creditsConsumed = job.creditsReserved;
-    job.error = { code: null, message: null, retryable: false };
+    const startedAt = new Date();
+    job.status = JOB_STATUS.PROCESSING;
+    job.startedAt = startedAt;
+    job.attempts += 1;
     await job.save();
 
-    return job;
-  } catch (err) {
-    const canRetry = Boolean(err.retryable) && job.attempts < job.maxAttempts && isQueueReady();
-    if (canRetry) {
-      job.status = JOB_STATUS.QUEUED;
-      job.error = {
-        code: err.code || 'AI_PROCESSING_ERROR',
-        message: err.message,
-        retryable: true,
-      };
+    try {
+      const modelConfig = await getModelForTool(job.toolName);
+      const signedInputUrl =
+        generateSignedImageUrl(originalImage.storageKey, {
+          format: originalImage.metadata?.format || 'png',
+          accessType: originalImage.accessType || 'authenticated',
+          ttlSeconds: 600,
+        }) || originalImage.secureUrl;
+
+      const aiResult = await invokePythonAIService({
+        job,
+        inputImageUrl: signedInputUrl,
+        modelConfig,
+      });
+
+      let outputBuffer;
+      if (aiResult.outputBase64) {
+        outputBuffer = Buffer.from(aiResult.outputBase64, 'base64');
+      } else {
+        const downloadRes = await fetch(aiResult.outputUrl, {
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!downloadRes.ok) {
+          const err = new Error('Failed to fetch AI output image from result URL');
+          err.code = 'AI_OUTPUT_FETCH_FAILED';
+          err.retryable = true;
+          throw err;
+        }
+        outputBuffer = Buffer.from(await downloadRes.arrayBuffer());
+      }
+
+      const outputImage = await uploadProcessedImage({
+        userId: job.user,
+        originalImage,
+        processingJob: job,
+        buffer: outputBuffer,
+      });
+
+      const outputImageId = outputImage?._id ?? outputImage?.id;
+
+      if (!outputImageId) {
+        const err = new Error('Processed image saved without a valid image ID');
+        err.code = 'OUTPUT_IMAGE_ID_MISSING';
+        err.retryable = false;
+        throw err;
+      }
+
+      await finalizeReservedCredits({
+        userId: job.user,
+        amount: job.creditsReserved,
+        jobId: job._id,
+        description: `Credits consumed for ${job.toolName} job`,
+      });
+
+      const completedAt = new Date();
+      job.status = JOB_STATUS.COMPLETED;
+      job.outputImage = outputImageId;
+      job.completedAt = completedAt;
+      job.processingDurationMs =
+        typeof aiResult.processingDurationMs === 'number'
+          ? Math.round(aiResult.processingDurationMs)
+          : completedAt.getTime() - startedAt.getTime();
+      if (aiResult.originalDimensions?.width && aiResult.originalDimensions?.height) {
+        job.originalDimensions = {
+          width: Number(aiResult.originalDimensions.width),
+          height: Number(aiResult.originalDimensions.height),
+        };
+      }
+      if (aiResult.enhancedDimensions?.width && aiResult.enhancedDimensions?.height) {
+        job.enhancedDimensions = {
+          width: Number(aiResult.enhancedDimensions.width),
+          height: Number(aiResult.enhancedDimensions.height),
+        };
+      }
+      if (aiResult.upscaleFactor) {
+        job.upscaleFactor = Number(aiResult.upscaleFactor);
+      }
+      if (aiResult.enhancementMode) {
+        job.enhancementMode = String(aiResult.enhancementMode);
+      }
+      job.creditsConsumed = job.creditsReserved;
+      job.error = { code: null, message: null, retryable: false };
       await job.save();
-      throw err;
+
+      if (originalImage.isTemporary) {
+        await deleteTemporaryOriginalImage(originalImage._id).catch((cleanupErr) => {
+          logger.warn('Failed to delete temporary original image after completion', {
+            jobId: jobKey,
+            message: cleanupErr.message,
+          });
+        });
+      }
+
+      return job;
+    } catch (err) {
+      const safeMessage = sanitizeErrorMessage(err.message);
+      const canRetry = Boolean(err.retryable) && job.attempts < job.maxAttempts && isQueueReady();
+      if (canRetry) {
+        job.status = JOB_STATUS.QUEUED;
+        job.error = {
+          code: err.code || 'AI_PROCESSING_ERROR',
+          message: safeMessage,
+          retryable: true,
+        };
+        await job.save();
+        throw err;
+      }
+
+      await markJobFailedAndRefund(job, {
+        code: err.code || 'AI_PROCESSING_ERROR',
+        message: safeMessage,
+        retryable: Boolean(err.retryable),
+      });
+
+      if (originalImage.isTemporary) {
+        await deleteTemporaryOriginalImage(originalImage._id).catch((cleanupErr) => {
+          logger.warn('Failed to delete temporary original image after failure', {
+            jobId: jobKey,
+            message: cleanupErr.message,
+          });
+        });
+      }
+
+      return ProcessingJob.findById(job._id);
     }
-
-    await markJobFailedAndRefund(job, {
-      code: err.code || 'AI_PROCESSING_ERROR',
-      message: err.message || 'AI processing failed',
-      retryable: Boolean(err.retryable),
-    });
-
-    return ProcessingJob.findById(job._id);
+  } finally {
+    activeJobsInProcess.delete(jobKey);
   }
 }
 
@@ -303,13 +364,21 @@ export async function initProcessingQueue() {
   }
 }
 
+export function buildBullJobId(processingJobId) {
+  const raw = String(processingJobId ?? '').trim();
+  if (!raw) {
+    throw new Error('Processing job ID is required to build a queue job ID');
+  }
+  return `job-${raw}`;
+}
+
 export async function enqueueProcessingJob(processingJob, priority = 0) {
   if (isQueueReady()) {
     const bullJob = await processingQueue.add(
       'process-image',
       { processingJobId: String(processingJob._id) },
       {
-        jobId: String(processingJob._id),
+        jobId: buildBullJobId(processingJob._id),
         priority: priority > 0 ? priority : undefined,
       }
     );

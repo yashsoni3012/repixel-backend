@@ -376,7 +376,7 @@ describe('User Dashboard API (GET /api/v1/user/dashboard)', () => {
                 lean: vi.fn().mockResolvedValue([
                   {
                     _id: 201,
-                    toolName: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+                    toolName: IMAGE_TOOLS.COLOR_ENHANCEMENT,
                     status: JOB_STATUS.COMPLETED,
                     createdAt: new Date('2026-12-12T10:00:00Z'),
                     originalImage: null,

@@ -21,7 +21,7 @@ All collections enable Mongoose `{ timestamps: true }` (`createdAt`, `updatedAt`
 - **Indexes**: `storageKey` (unique), `{ user: 1, createdAt: -1 }`, `{ status: 1, createdAt: -1 }`.
 
 ### 5. `processingjobs` (`ProcessingJob`)
-- **Fields**: `user`, `originalImage`, `outputImage`, `toolName` (`image_enhancement` | `image_upscaling` | `old_photo_restoration` | `face_restoration` | `background_removal`), `modelName`, `settings`, `status` (`queued` | `processing` | `completed` | `failed` | `cancelled`), `queueJobId`, `queuePosition`, `attempts`, `maxAttempts`, `startedAt`, `completedAt`, `processingDurationMs`, `error` (`code`, `message`, `retryable`), `creditsReserved`, `creditsConsumed`, `creditsRefunded`, `cancelledBy`.
+- **Fields**: `user`, `originalImage`, `outputImage`, `toolName` (`image_upscaling` | `color_enhancement` | `old_photo_restoration`; legacy historical records preserved), `modelName`, `settings`, `status` (`queued` | `processing` | `completed` | `failed` | `cancelled`), `queueJobId`, `queuePosition`, `attempts`, `maxAttempts`, `startedAt`, `completedAt`, `processingDurationMs`, `error` (`code`, `message`, `retryable`), `creditsReserved`, `creditsConsumed`, `creditsRefunded`, `cancelledBy`.
 - **Indexes**: `{ user: 1, createdAt: -1 }`, `{ status: 1, createdAt: -1 }`, `{ toolName: 1, status: 1 }`.
 
 ### 6. `credittransactions` (`CreditTransaction`)

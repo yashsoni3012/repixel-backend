@@ -7,7 +7,7 @@ import Image from '../src/models/Image.js';
 import { validateUploadedImageBuffer } from '../src/middleware/uploadMiddleware.js';
 import * as storageService from '../src/services/storageService.js';
 import * as imageService from '../src/services/imageService.js';
-import { CLOUDINARY_FOLDERS } from '../src/config/cloudinary.js';
+import cloudinary, { CLOUDINARY_FOLDERS } from '../src/config/cloudinary.js';
 import { generateUserAccessToken } from '../src/utils/generateToken.js';
 import { USER_STATUS, IMAGE_STATUS } from '../src/constants/jobStatus.js';
 
@@ -82,7 +82,7 @@ describe('Image Upload Validation & Ownership', () => {
 
   it('uploads valid image through /api/v1/images/upload when storage succeeds', async () => {
     const validPng = createValidPngBuffer(128, 128);
-    vi.spyOn(storageService, 'uploadImageBuffer').mockResolvedValue({
+    const uploadSpy = vi.spyOn(storageService, 'uploadImageBuffer').mockResolvedValue({
       storageProvider: 'cloudinary',
       storageKey: 'repixel/users/123/originals/abc',
       secureUrl: 'https://res.cloudinary.com/demo/image/authenticated/abc.png',
@@ -126,6 +126,12 @@ describe('Image Upload Validation & Ownership', () => {
 
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
+    expect(uploadSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        buffer: validPng,
+        format: 'png',
+      })
+    );
     expect(res.body.data.image.signedUrl).toBe(
       'https://res.cloudinary.com/demo/signed-abc.png'
     );
@@ -230,5 +236,76 @@ describe('Image Upload Validation & Ownership', () => {
     );
     expect(ownedDoc.status).toBe(IMAGE_STATUS.DELETED);
     expect(ownedDoc.save).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues uploading when Cloudinary SDK v2 returns nested 404 during asset verification', async () => {
+    const validPng = createValidPngBuffer(64, 64);
+
+    vi.spyOn(cloudinary.api, 'resource').mockRejectedValue({
+      request_options: { method: 'GET' },
+      query_params: '',
+      error: {
+        message: 'Resource not found - repixel/processed/job_10',
+        http_code: 404,
+      },
+    });
+
+    const uploadStreamSpy = vi
+      .spyOn(cloudinary.uploader, 'upload_stream')
+      .mockImplementation((_opts, cb) => {
+        return {
+          end: () =>
+            cb(null, {
+              public_id: 'repixel/processed/job_10',
+              secure_url: 'https://res.cloudinary.com/demo/job_10.jpg',
+              resource_type: 'image',
+              type: 'authenticated',
+              format: 'jpeg',
+              width: 2228,
+              height: 2822,
+              bytes: 800000,
+            }),
+        };
+      });
+
+    const result = await storageService.uploadImageBuffer({
+      buffer: validPng,
+      folder: CLOUDINARY_FOLDERS.PROCESSED,
+      userId,
+      format: 'jpeg',
+      accessType: 'authenticated',
+      processingJobId: 10,
+    });
+
+    expect(uploadStreamSpy).toHaveBeenCalledTimes(1);
+    expect(result.reused).toBe(false);
+    expect(result.publicId).toBe('repixel/processed/job_10');
+  });
+
+  it('throws when Cloudinary asset verification fails with a non-404 error', async () => {
+    const validPng = createValidPngBuffer(64, 64);
+
+    vi.spyOn(cloudinary.api, 'resource').mockRejectedValue({
+      request_options: { method: 'GET' },
+      error: {
+        message: 'Internal server error',
+        http_code: 500,
+      },
+    });
+
+    const uploadStreamSpy = vi.spyOn(cloudinary.uploader, 'upload_stream');
+
+    await expect(
+      storageService.uploadImageBuffer({
+        buffer: validPng,
+        folder: CLOUDINARY_FOLDERS.PROCESSED,
+        userId,
+        format: 'jpeg',
+        accessType: 'authenticated',
+        processingJobId: 11,
+      })
+    ).rejects.toThrow('Unable to verify existing Cloudinary asset');
+
+    expect(uploadStreamSpy).not.toHaveBeenCalled();
   });
 });

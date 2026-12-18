@@ -140,7 +140,7 @@ describe('Authentication & RBAC Permissions', () => {
     const financeToken = generateAdminAccessToken(financeAdmin);
 
     const modelAttempt = await request(app)
-      .patch('/api/v1/admin/models/repixel-enhance-v2/config')
+      .patch('/api/v1/admin/models/repixel-upscale-realesrgan/config')
       .set('Authorization', `Bearer ${financeToken}`)
       .send({ enabled: false });
 
@@ -604,16 +604,62 @@ describe('Authentication & RBAC Permissions', () => {
       select: vi.fn().mockResolvedValue(superAdmin),
     });
     vi.spyOn(AIModel, 'updateOne').mockResolvedValue({});
+    vi.spyOn(AIModel, 'updateMany').mockResolvedValue({});
     vi.spyOn(ActivityLog, 'create').mockResolvedValue({});
 
-    // 1. Endpoints catalog check (even if Python AI is offline in unit tests)
+    // 1. Endpoints catalog check returns ONLY the 3 retained AI endpoints
     const epRes = await request(app)
       .get('/api/v1/admin/tools/endpoints')
       .set('Authorization', `Bearer ${superToken}`);
     expect(epRes.status).toBe(200);
-    expect(epRes.body.data.endpoints.some((e) => e.endpointPath === '/api/ai/hdr')).toBe(true);
+    expect(epRes.body.data.endpoints.map((e) => e.endpointPath)).toEqual([
+      '/api/ai/upscale',
+      '/api/ai/color-enhance',
+      '/api/ai/restore-photo',
+    ]);
 
-    // 2. Create a new AI Tool model sending ONLY name and creditCost
+    // 2. Reject creating or reactivating removed AI tools
+    const removedCreateRes = await request(app)
+      .post('/api/v1/admin/tools')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({
+        name: 'Face Restoration',
+        tool: 'face_restoration',
+        endpointPath: '/api/ai/restore-face',
+        creditCost: 2,
+      });
+    expect(removedCreateRes.status).toBe(400);
+
+    vi.spyOn(AIModel, 'findOne').mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue({
+        _id: 9,
+        modelId: 'repixel-bg-rmbg2',
+        tool: 'background_removal',
+        enabled: false,
+      }),
+    });
+    const reactivateRes = await request(app)
+      .patch('/api/v1/admin/tools/9/status')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ enabled: true });
+    expect(reactivateRes.status).toBe(400);
+
+    // 3. Reject assigning removed tools to a subscription plan
+    const badPlanRes = await request(app)
+      .post('/api/v1/admin/plans')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({
+        name: 'Invalid Plan',
+        slug: 'invalid-plan',
+        price: 499,
+        billingCycle: 'monthly',
+        durationDays: 30,
+        monthlyCredits: 100,
+        allowedTools: ['image_upscaling', 'image_enhancement'],
+      });
+    expect(badPlanRes.status).toBe(400);
+
+    // 4. Create valid retained AI Tool config and Plan using only retained tools
     vi.spyOn(AIModel, 'findOne').mockReturnValue({ lean: vi.fn().mockResolvedValue(null) });
     const createModelSpy = vi.spyOn(AIModel, 'create').mockImplementation(async (doc) => ({
       _id: 6,
@@ -625,69 +671,65 @@ describe('Authentication & RBAC Permissions', () => {
       .post('/api/v1/admin/tools')
       .set('Authorization', `Bearer ${superToken}`)
       .send({
-        name: 'HDR Pro Boost',
+        name: 'Color Enhancement',
         creditCost: 2,
       });
 
     expect(createRes.status).toBe(201);
     expect(createModelSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'HDR Pro Boost',
-        tool: 'hdr_pro_boost',
-        modelId: 'repixel-hdr-pro-boost',
-        endpointPath: '/api/ai/hdr-pro-boost',
+        name: 'Color Enhancement',
+        tool: 'color_enhancement',
+        modelId: 'repixel-color-enhance-v1',
+        endpointPath: '/api/ai/color-enhance',
         version: '1.0.0',
         creditCost: 2,
-        defaultSettings: { hdrStrength: 0.75 },
       })
     );
-    expect(createRes.body.data.model.tool).toBe('hdr_pro_boost');
-    expect(createRes.body.data.model.endpointPath).toBe('/api/ai/hdr-pro-boost');
 
-    // 3. Create Plan selecting the newly created AI tool
-    vi.spyOn(AIModel, 'find').mockReturnValue({
-      select: vi.fn().mockReturnValue({
-        lean: vi.fn().mockResolvedValue([
-          { tool: 'image_enhancement', enabled: true },
-          { tool: 'hdr_pro_boost', enabled: true },
-        ]),
-      }),
-    });
     vi.spyOn(SubscriptionPlan, 'create').mockResolvedValue({
       _id: 4,
-      name: 'Studio HDR',
-      slug: 'studio-hdr',
+      name: 'Studio Color',
+      slug: 'studio-color',
       price: 999,
       currency: 'INR',
       billingCycle: 'monthly',
       durationDays: 30,
       monthlyCredits: 300,
-      allowedTools: ['image_enhancement', 'hdr_pro_boost'],
+      allowedTools: ['image_upscaling', 'color_enhancement'],
     });
 
     const planRes = await request(app)
       .post('/api/v1/admin/plans')
       .set('Authorization', `Bearer ${superToken}`)
       .send({
-        name: 'Studio HDR',
-        slug: 'studio-hdr',
+        name: 'Studio Color',
+        slug: 'studio-color',
         price: 999,
         billingCycle: 'monthly',
         durationDays: 30,
         monthlyCredits: 300,
-        allowedTools: ['image_enhancement', 'hdr_pro_boost'],
+        allowedTools: ['image_upscaling', 'color_enhancement'],
       });
     expect(planRes.status).toBe(201);
     expect(planRes.body.data.plan.allowedTools).toEqual([
-      'image_enhancement',
-      'hdr_pro_boost',
+      'image_upscaling',
+      'color_enhancement',
     ]);
 
-    // 4. Toggle status and delete custom AI tool
+    // 5. Toggle status and delete retained model entry
+    vi.spyOn(AIModel, 'findOne').mockReturnValueOnce({
+      lean: vi.fn().mockResolvedValue({
+        _id: 6,
+        modelId: 'repixel-color-enhance-v1',
+        tool: 'color_enhancement',
+        enabled: true,
+      }),
+    });
     vi.spyOn(AIModel, 'findOneAndUpdate').mockResolvedValue({
       _id: 6,
-      modelId: 'repixel-hdr-pro',
-      tool: 'hdr_enhancement',
+      modelId: 'repixel-color-enhance-v1',
+      tool: 'color_enhancement',
       enabled: false,
     });
     const statusRes = await request(app)
@@ -699,8 +741,8 @@ describe('Authentication & RBAC Permissions', () => {
 
     vi.spyOn(AIModel, 'findOneAndDelete').mockResolvedValue({
       _id: 6,
-      modelId: 'repixel-hdr-pro',
-      tool: 'hdr_enhancement',
+      modelId: 'repixel-color-enhance-v1',
+      tool: 'color_enhancement',
     });
     vi.spyOn(AIModel, 'exists').mockResolvedValue(null);
     vi.spyOn(SubscriptionPlan, 'updateMany').mockResolvedValue({});

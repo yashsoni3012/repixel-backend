@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import Image from '../models/Image.js';
 import ApiError from '../utils/ApiError.js';
+import env from '../config/env.js';
 import { IMAGE_STATUS } from '../constants/jobStatus.js';
 import { CLOUDINARY_FOLDERS } from '../config/cloudinary.js';
 import { validateUploadedImageBuffer } from '../middleware/uploadMiddleware.js';
@@ -53,13 +54,17 @@ async function cleanupTempFile(file) {
   }
 }
 
-export async function uploadOriginalImage(userId, file) {
+export async function uploadOriginalImage(userId, file, { temporary = false } = {}) {
   try {
     const metadata = await validateUploadedImageBuffer(file);
+    const targetFolder = temporary ? CLOUDINARY_FOLDERS.TEMP : CLOUDINARY_FOLDERS.ORIGINALS;
+    const expiresAt = temporary
+      ? new Date(Date.now() + env.tempStorage.ttlMinutes * 60 * 1000)
+      : null;
 
     const uploaded = await uploadImageBuffer({
-      buffer: metadata.buffer,
-      folder: CLOUDINARY_FOLDERS.ORIGINALS,
+      buffer: file.buffer,
+      folder: targetFolder,
       userId,
       format: metadata.format,
       accessType: 'authenticated',
@@ -73,12 +78,14 @@ export async function uploadOriginalImage(userId, file) {
         storageProvider: uploaded.storageProvider,
         publicId: uploaded.publicId || uploaded.storageKey,
         storageKey: uploaded.storageKey,
-        folder: uploaded.folder || CLOUDINARY_FOLDERS.ORIGINALS,
+        folder: uploaded.folder || targetFolder,
         secureUrl: uploaded.secureUrl,
         optimizedUrl: uploaded.optimizedUrl || uploaded.secureUrl,
         thumbnailUrl: uploaded.thumbnailUrl || uploaded.secureUrl,
         resourceType: uploaded.resourceType,
         accessType: uploaded.accessType,
+        isTemporary: temporary,
+        expiresAt,
         metadata: {
           width: uploaded.width || metadata.width,
           height: uploaded.height || metadata.height,
@@ -97,6 +104,53 @@ export async function uploadOriginalImage(userId, file) {
   } finally {
     await cleanupTempFile(file);
   }
+}
+
+export async function deleteTemporaryOriginalImage(imageId) {
+  if (!imageId) return { deleted: false };
+  const image = await Image.findOne({
+    _id: imageId,
+    kind: 'original',
+    isTemporary: true,
+    status: { $ne: IMAGE_STATUS.DELETED },
+  });
+  if (!image) return { deleted: false };
+
+  await deleteImageAsset(
+    image.publicId || image.storageKey,
+    image.accessType,
+    image.thumbnailPublicId
+  );
+
+  image.status = IMAGE_STATUS.DELETED;
+  image.deletedAt = new Date();
+  await image.save();
+  return { deleted: true, imageId: image._id };
+}
+
+export async function cleanupExpiredTemporaryImages(limit = 50) {
+  const now = new Date();
+  const expired = await Image.find({
+    kind: 'original',
+    isTemporary: true,
+    status: { $ne: IMAGE_STATUS.DELETED },
+    expiresAt: { $ne: null, $lte: now },
+  })
+    .limit(limit);
+
+  let cleaned = 0;
+  for (const image of expired) {
+    await deleteImageAsset(
+      image.publicId || image.storageKey,
+      image.accessType,
+      image.thumbnailPublicId
+    );
+    image.status = IMAGE_STATUS.DELETED;
+    image.deletedAt = new Date();
+    await image.save();
+    cleaned += 1;
+  }
+  return cleaned;
 }
 
 // export async function uploadProcessedImage({

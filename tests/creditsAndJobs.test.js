@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
+import { Job } from 'bullmq';
 import app from '../src/app.js';
 import User from '../src/models/User.js';
 import Image from '../src/models/Image.js';
@@ -42,13 +43,11 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     });
   });
 
-  it('computes server-side credit costs for tools and upscale factors', () => {
-    expect(resolveToolCreditCost(IMAGE_TOOLS.IMAGE_ENHANCEMENT)).toBe(1);
+  it('computes server-side credit costs for retained tools and upscale factors', () => {
     expect(resolveToolCreditCost(IMAGE_TOOLS.IMAGE_UPSCALING, { scale: 2 })).toBe(2);
     expect(resolveToolCreditCost(IMAGE_TOOLS.IMAGE_UPSCALING, { scale: 4 })).toBe(4);
+    expect(resolveToolCreditCost(IMAGE_TOOLS.COLOR_ENHANCEMENT)).toBe(2);
     expect(resolveToolCreditCost(IMAGE_TOOLS.OLD_PHOTO_RESTORATION)).toBe(3);
-    expect(resolveToolCreditCost(IMAGE_TOOLS.FACE_RESTORATION)).toBe(2);
-    expect(resolveToolCreditCost(IMAGE_TOOLS.BACKGROUND_REMOVAL)).toBe(1);
   });
 
   it('prevents negative balances when reserving credits', async () => {
@@ -134,13 +133,13 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
         job: {
           _id: 103,
           user: userId,
-          toolName: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+          toolName: IMAGE_TOOLS.COLOR_ENHANCEMENT,
           settings: {},
         },
         inputImageUrl: 'https://example.com/input.png',
         modelConfig: {
-          modelId: 'repixel-enhance-v2',
-          endpointPath: '/api/ai/enhance',
+          modelId: 'repixel-color-enhance-v1',
+          endpointPath: '/api/ai/color-enhance',
           timeoutMs: 1000,
           defaultSettings: {},
         },
@@ -148,16 +147,17 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     ).rejects.toThrow(/AI service/i);
   });
 
-  it('normalizes all 5 frontend AI tool route slugs and rejects invalid tool names', () => {
-    expect(normalizeToolName('enhance')).toBe(IMAGE_TOOLS.IMAGE_ENHANCEMENT);
+  it('normalizes only the 3 retained AI tool route slugs and rejects removed/invalid tool names', () => {
     expect(normalizeToolName('upscale')).toBe(IMAGE_TOOLS.IMAGE_UPSCALING);
+    expect(normalizeToolName('color-enhance')).toBe(IMAGE_TOOLS.COLOR_ENHANCEMENT);
     expect(normalizeToolName('restore')).toBe(IMAGE_TOOLS.OLD_PHOTO_RESTORATION);
-    expect(normalizeToolName('face')).toBe(IMAGE_TOOLS.FACE_RESTORATION);
-    expect(normalizeToolName('remove-bg')).toBe(IMAGE_TOOLS.BACKGROUND_REMOVAL);
+    expect(normalizeToolName('enhance')).toBeNull();
+    expect(normalizeToolName('face')).toBeNull();
+    expect(normalizeToolName('remove-bg')).toBeNull();
     expect(normalizeToolName('unknown-tool')).toBeNull();
   });
 
-  it('supports POST /api/v1/images/process/enhance (JSON & multipart) and GET /api/v1/user/images', async () => {
+  it('supports POST /api/v1/images/process/color-enhance (JSON) and rejects removed tools', async () => {
     const imageId = 10;
     const jobId = 104;
 
@@ -172,12 +172,12 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     vi.spyOn(Image, 'findOne').mockResolvedValue(origImage);
     vi.spyOn(AIModel, 'findOne').mockReturnValue({
       lean: vi.fn().mockResolvedValue({
-        modelId: 'repixel-enhance-v2',
-        name: 'RePixel Enhance v2',
-        tool: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+        modelId: 'repixel-color-enhance-v1',
+        name: 'Color Enhancement',
+        tool: IMAGE_TOOLS.COLOR_ENHANCEMENT,
         enabled: true,
         maxResolution: { width: 4096, height: 4096 },
-        defaultSettings: { denoiseStrength: 0.4 },
+        defaultSettings: { profile: 'natural', strength: 65, autoWhiteBalance: true },
       }),
     });
     vi.spyOn(Subscription, 'findOne').mockReturnValue({
@@ -193,10 +193,10 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
       _id: jobId,
       user: userId,
       originalImage: imageId,
-      toolName: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
-      modelName: 'repixel-enhance-v2',
+      toolName: IMAGE_TOOLS.COLOR_ENHANCEMENT,
+      modelName: 'repixel-color-enhance-v1',
       status: JOB_STATUS.QUEUED,
-      creditsReserved: 1,
+      creditsReserved: 2,
       save: vi.fn().mockResolvedValue(true),
     };
     vi.spyOn(ProcessingJob, 'create').mockResolvedValue([createdJobDoc]);
@@ -205,19 +205,33 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
       transaction: {},
     });
 
-    const enhanceRes = await request(app)
-      .post('/api/v1/images/process/enhance')
+    const colorRes = await request(app)
+      .post('/api/v1/images/process/color-enhance')
       .set('Authorization', `Bearer ${authToken}`)
       .send({
         imageId: String(imageId),
-        mode: 'studio_ultra',
-        noiseReduction: 45,
-        hdrColorEnhancement: false,
+        profile: 'natural',
+        strength: 65,
       });
 
-    expect(enhanceRes.status).toBe(201);
-    expect(enhanceRes.body.success).toBe(true);
-    expect(enhanceRes.body.data.job.toolName).toBe(IMAGE_TOOLS.IMAGE_ENHANCEMENT);
+    expect(colorRes.status).toBe(201);
+    expect(colorRes.body.success).toBe(true);
+    expect(colorRes.body.data.job.toolName).toBe(IMAGE_TOOLS.COLOR_ENHANCEMENT);
+
+    // Removed tools must be rejected -> 400
+    for (const removedSlug of ['enhance', 'face-restore', 'remove-bg']) {
+      const removedRes = await request(app)
+        .post(`/api/v1/images/process/${removedSlug}`)
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({ imageId: String(imageId) });
+      expect(removedRes.status).toBe(400);
+    }
+
+    const removedJobRes = await request(app)
+      .post('/api/v1/processing/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId, toolName: 'face_restoration' });
+    expect(removedJobRes.status).toBe(400);
 
     // Invalid tool slug -> 400
     vi.spyOn(AIModel, 'findOne').mockReturnValueOnce({
@@ -260,7 +274,7 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
 
     // 1. Unreachable AI service -> 503 (never returns 201 with outputImage: null)
     const downRes = await request(app)
-      .post('/api/v1/images/process/enhance?wait=true')
+      .post('/api/v1/images/process/upscale?wait=true')
       .set('Authorization', `Bearer ${authToken}`)
       .send({ imageId: String(imageId) });
 
@@ -279,12 +293,12 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     });
     vi.spyOn(AIModel, 'findOne').mockReturnValue({
       lean: vi.fn().mockResolvedValue({
-        modelId: 'repixel-enhance-v2',
-        name: 'RePixel Enhance v2',
-        tool: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+        modelId: 'repixel-upscale-realesrgan',
+        name: 'Image Upscaler',
+        tool: IMAGE_TOOLS.IMAGE_UPSCALING,
         enabled: true,
         maxResolution: { width: 4096, height: 4096 },
-        defaultSettings: {},
+        defaultSettings: { scale: 2 },
       }),
     });
     vi.spyOn(Subscription, 'findOne').mockReturnValue({
@@ -298,9 +312,9 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
         _id: jobId,
         user: userId,
         originalImage: imageId,
-        toolName: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+        toolName: IMAGE_TOOLS.IMAGE_UPSCALING,
         status: JOB_STATUS.QUEUED,
-        creditsReserved: 1,
+        creditsReserved: 2,
         save: vi.fn().mockResolvedValue(true),
       },
     ]);
@@ -336,7 +350,7 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     );
 
     const okRes = await request(app)
-      .post('/api/v1/images/process/enhance?wait=true')
+      .post('/api/v1/images/process/upscale?wait=true')
       .set('Authorization', `Bearer ${authToken}`)
       .send({ imageId: String(imageId) });
 
@@ -351,7 +365,7 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     expect(okRes.body.data.outputImage._id).toBe(outId);
   });
 
-  it('returns user-friendly credit message when user lacks credits on POST /api/v1/images/process/enhance', async () => {
+  it('returns user-friendly credit message when user lacks credits on POST /api/v1/images/process/color-enhance', async () => {
     const imageId = 13;
     vi.spyOn(Image, 'findOne').mockResolvedValue({
       _id: imageId,
@@ -362,10 +376,11 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     });
     vi.spyOn(AIModel, 'findOne').mockReturnValue({
       lean: vi.fn().mockResolvedValue({
-        modelId: 'repixel-enhance-v2',
-        name: 'RePixel Enhance v2',
-        tool: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+        modelId: 'repixel-color-enhance-v1',
+        name: 'Color Enhancement',
+        tool: IMAGE_TOOLS.COLOR_ENHANCEMENT,
         enabled: true,
+        creditCost: 2,
         maxResolution: { width: 4096, height: 4096 },
         defaultSettings: {},
       }),
@@ -381,9 +396,9 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
         _id: 106,
         user: userId,
         originalImage: imageId,
-        toolName: IMAGE_TOOLS.IMAGE_ENHANCEMENT,
+        toolName: IMAGE_TOOLS.COLOR_ENHANCEMENT,
         status: JOB_STATUS.QUEUED,
-        creditsReserved: 1,
+        creditsReserved: 2,
       },
     ]);
     vi.spyOn(User, 'findById')
@@ -397,14 +412,14 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     vi.spyOn(User, 'findOneAndUpdate').mockResolvedValue(null);
 
     const res = await request(app)
-      .post('/api/v1/images/process/enhance')
+      .post('/api/v1/images/process/color-enhance')
       .set('Authorization', `Bearer ${authToken}`)
       .send({ imageId: String(imageId) });
 
     expect(res.status).toBe(400);
     expect(res.body.success).toBe(false);
     expect(res.body.message).toBe(
-      'You do not have enough credits to process this image (requires 1 credit, available 0). Please purchase more credits or upgrade your plan.'
+      'You do not have enough credits to process this image (requires 2 credits, available 0). Please purchase more credits or upgrade your plan.'
     );
     expect(res.body.errors).toEqual([
       {
@@ -500,56 +515,274 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
     expect(result.outputImage).toBe(702);
   });
 
-  it('supports processing custom DB-defined AI tools with custom creditCost via /images/process/:tool', async () => {
-    const customModel = {
-      _id: 6,
-      modelId: 'repixel-hdr-pro',
-      name: 'HDR Pro Boost',
-      tool: 'hdr_enhancement',
-      endpointPath: '/api/ai/hdr',
-      enabled: true,
-      creditCost: 2,
-      maxResolution: { width: 4096, height: 4096 },
-      defaultSettings: { hdrStrength: 0.75 },
-    };
-
+  it('rejects processing removed/unsupported tools via /images/process/:tool', async () => {
     vi.spyOn(AIModel, 'findOne').mockReturnValue({
-      lean: vi.fn().mockResolvedValue(customModel),
+      lean: vi.fn().mockResolvedValue(null),
     });
+
+    const res = await request(app)
+      .post('/api/v1/images/process/background-removal')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId: 21 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toMatch(/removed/i);
+  });
+
+  it('rejects invalid upscale factor (anything other than 2 or 4)', async () => {
+    const res = await request(app)
+      .post('/api/v1/images/process/upscale')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId: 21, scale: 3 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toMatch(/upscale factor/i);
+  });
+
+  it('returns upscale dimensions, factor, and duration metadata on sync upscale completion', async () => {
+    const imageId = 31;
+    const jobId = 301;
+    const outId = 32;
+
+    vi.spyOn(aiService, 'assertAIServiceAvailable').mockResolvedValue({ available: true });
     vi.spyOn(Image, 'findOne').mockResolvedValue({
-      _id: 21,
+      _id: imageId,
       user: userId,
       status: IMAGE_STATUS.ACTIVE,
-      metadata: { width: 800, height: 600, format: 'png' },
+      metadata: { width: 320, height: 240, format: 'png' },
       secureUrl: 'https://res.cloudinary.com/demo/orig.png',
+    });
+    vi.spyOn(AIModel, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue({
+        modelId: 'repixel-upscale-realesrgan',
+        name: 'Image Upscaler',
+        tool: IMAGE_TOOLS.IMAGE_UPSCALING,
+        enabled: true,
+        creditCost: 2,
+        maxResolution: { width: 4096, height: 4096 },
+        defaultSettings: { scale: 2 },
+      }),
     });
     vi.spyOn(Subscription, 'findOne').mockReturnValue({
       populate: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(null) }),
     });
+    vi.spyOn(SystemSetting, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue(null),
+    });
     vi.spyOn(ProcessingJob, 'create').mockResolvedValue([
       {
-        _id: 801,
+        _id: jobId,
         user: userId,
-        originalImage: 21,
-        toolName: 'hdr_enhancement',
-        modelName: 'repixel-hdr-pro',
+        originalImage: imageId,
+        toolName: IMAGE_TOOLS.IMAGE_UPSCALING,
+        status: JOB_STATUS.QUEUED,
+        creditsReserved: 4,
+        save: vi.fn().mockResolvedValue(true),
+      },
+    ]);
+    vi.spyOn(creditService, 'reserveCredits').mockResolvedValue({
+      user: activeUser,
+      transaction: {},
+    });
+    vi.spyOn(processingQueue, 'executeProcessingJob').mockResolvedValue({
+      _id: jobId,
+      status: JOB_STATUS.COMPLETED,
+    });
+    vi.spyOn(ProcessingJob, 'findById').mockReturnValue({
+      populate: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({
+            _id: jobId,
+            status: JOB_STATUS.COMPLETED,
+            upscaleFactor: 4,
+            processingDurationMs: 1420,
+            originalDimensions: { width: 320, height: 240 },
+            enhancedDimensions: { width: 1280, height: 960 },
+            originalImage: { _id: imageId, secureUrl: 'https://res.cloudinary.com/demo/orig.png' },
+            outputImage: {
+              _id: outId,
+              publicId: 'repixel/processed/out_32',
+              storageKey: 'repixel/processed/out_32',
+              accessType: 'authenticated',
+              secureUrl: 'https://res.cloudinary.com/demo/out_32.png',
+              optimizedUrl: 'https://res.cloudinary.com/demo/f_auto,q_auto/out_32.png',
+              metadata: { width: 1280, height: 960, format: 'png' },
+            },
+          }),
+        }),
+      }),
+    });
+    vi.spyOn(storageService, 'generateOptimizedImageUrl').mockReturnValue(
+      'https://res.cloudinary.com/demo/f_auto,q_auto/out_32.png'
+    );
+
+    const res = await request(app)
+      .post('/api/v1/images/process/upscale?wait=true')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId: String(imageId), scale: 4 });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.status).toBe('completed');
+    expect(res.body.data.upscaleFactor).toBe(4);
+    expect(res.body.data.originalDimensions).toEqual({ width: 320, height: 240 });
+    expect(res.body.data.enhancedDimensions).toEqual({ width: 1280, height: 960 });
+    expect(res.body.data.processingDurationMs).toBe(1420);
+    expect(res.body.data.resolution).toBe('1280 × 960');
+  });
+
+  it('prevents duplicate execution of a job already marked processing', async () => {
+    const findSpy = vi.spyOn(ProcessingJob, 'findById').mockResolvedValue({
+      _id: 999,
+      status: JOB_STATUS.PROCESSING,
+    });
+    const imgSpy = vi.spyOn(Image, 'findById');
+
+    const res = await processingQueue.executeProcessingJob(999);
+    expect(res.status).toBe(JOB_STATUS.PROCESSING);
+    expect(findSpy).toHaveBeenCalledWith(999);
+    expect(imgSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid color enhancement mode (only natural, vibrant, auto allowed)', async () => {
+    const res = await request(app)
+      .post('/api/v1/images/process/color-enhance')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId: 21, mode: 'neon_filter' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toMatch(/enhancement mode/i);
+  });
+
+  it('returns enhancementMode, original/output dimensions, and duration on sync color enhancement', async () => {
+    const imageId = 41;
+    const jobId = 401;
+    const outId = 42;
+
+    vi.spyOn(aiService, 'assertAIServiceAvailable').mockResolvedValue({ available: true });
+    vi.spyOn(Image, 'findOne').mockResolvedValue({
+      _id: imageId,
+      user: userId,
+      status: IMAGE_STATUS.ACTIVE,
+      metadata: { width: 800, height: 600, format: 'jpeg' },
+      secureUrl: 'https://res.cloudinary.com/demo/orig_41.jpg',
+    });
+    vi.spyOn(AIModel, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue({
+        modelId: 'repixel-color-enhance-v1',
+        name: 'Color Enhancement',
+        tool: IMAGE_TOOLS.COLOR_ENHANCEMENT,
+        enabled: true,
+        creditCost: 2,
+        maxResolution: { width: 6000, height: 6000 },
+        defaultSettings: { mode: 'auto', strength: 100 },
+      }),
+    });
+    vi.spyOn(Subscription, 'findOne').mockReturnValue({
+      populate: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(null) }),
+    });
+    vi.spyOn(SystemSetting, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue(null),
+    });
+    vi.spyOn(ProcessingJob, 'create').mockResolvedValue([
+      {
+        _id: jobId,
+        user: userId,
+        originalImage: imageId,
+        toolName: IMAGE_TOOLS.COLOR_ENHANCEMENT,
+        enhancementMode: 'vibrant',
         status: JOB_STATUS.QUEUED,
         creditsReserved: 2,
         save: vi.fn().mockResolvedValue(true),
       },
     ]);
-    const reserveSpy = vi.spyOn(creditService, 'reserveCredits').mockResolvedValue({
+    vi.spyOn(creditService, 'reserveCredits').mockResolvedValue({
       user: activeUser,
       transaction: {},
     });
+    vi.spyOn(processingQueue, 'executeProcessingJob').mockResolvedValue({
+      _id: jobId,
+      status: JOB_STATUS.COMPLETED,
+    });
+    vi.spyOn(ProcessingJob, 'findById').mockReturnValue({
+      populate: vi.fn().mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({
+            _id: jobId,
+            status: JOB_STATUS.COMPLETED,
+            enhancementMode: 'vibrant',
+            processingDurationMs: 42,
+            originalDimensions: { width: 800, height: 600 },
+            enhancedDimensions: { width: 800, height: 600 },
+            originalImage: { _id: imageId, secureUrl: 'https://res.cloudinary.com/demo/orig_41.jpg' },
+            outputImage: {
+              _id: outId,
+              publicId: 'repixel/processed/out_42',
+              storageKey: 'repixel/processed/out_42',
+              accessType: 'authenticated',
+              secureUrl: 'https://res.cloudinary.com/demo/out_42.jpg',
+              optimizedUrl: 'https://res.cloudinary.com/demo/f_auto,q_auto/out_42.jpg',
+              metadata: { width: 800, height: 600, format: 'jpeg' },
+            },
+          }),
+        }),
+      }),
+    });
+    vi.spyOn(storageService, 'generateOptimizedImageUrl').mockReturnValue(
+      'https://res.cloudinary.com/demo/f_auto,q_auto/out_42.jpg'
+    );
 
     const res = await request(app)
-      .post('/api/v1/images/process/hdr-enhancement')
+      .post('/api/v1/images/process/color-enhance?wait=true')
       .set('Authorization', `Bearer ${authToken}`)
-      .send({ imageId: 21 });
+      .send({ imageId: String(imageId), mode: 'vibrant' });
 
     expect(res.status).toBe(201);
-    expect(res.body.data.job.toolName).toBe('hdr_enhancement');
-    expect(reserveSpy).toHaveBeenCalledWith(expect.objectContaining({ amount: 2 }));
+    expect(res.body.data.status).toBe('completed');
+    expect(res.body.data.enhancementMode).toBe('vibrant');
+    expect(res.body.data.originalDimensions).toEqual({ width: 800, height: 600 });
+    expect(res.body.data.enhancedDimensions).toEqual({ width: 800, height: 600 });
+    expect(res.body.data.processingDurationMs).toBe(42);
+  });
+
+  it('builds non-integer BullMQ custom jobIds that pass BullMQ validateOptions', () => {
+    const numericId = 6;
+    const objectId = new mongoose.Types.ObjectId();
+
+    const oldJob = {
+      name: 'process-image',
+      opts: { jobId: String(numericId) },
+    };
+    expect(() =>
+      Job.prototype.validateOptions.call(oldJob, { data: JSON.stringify({ processingJobId: String(numericId) }) })
+    ).toThrow(/Custom Id cannot be integers/i);
+
+    const bullJobId = processingQueue.buildBullJobId(numericId);
+    expect(bullJobId).toBe('job-6');
+    expect(bullJobId.includes(':')).toBe(false);
+
+    const validJob = {
+      name: 'process-image',
+      opts: { jobId: bullJobId },
+    };
+    expect(() =>
+      Job.prototype.validateOptions.call(validJob, { data: JSON.stringify({ processingJobId: String(numericId) }) })
+    ).not.toThrow();
+
+    expect(processingQueue.buildBullJobId('42')).toBe('job-42');
+    expect(processingQueue.buildBullJobId(objectId)).toBe(`job-${objectId.toString()}`);
+    expect(() => processingQueue.buildBullJobId('')).toThrow(/Processing job ID is required/i);
+    expect(() => processingQueue.buildBullJobId(null)).toThrow(/Processing job ID is required/i);
+  });
+
+  it('returns local fallback queueJobId when Redis queue is not initialized', async () => {
+    const result = await processingQueue.enqueueProcessingJob({ _id: 6 });
+    expect(result).toEqual({
+      queueJobId: 'local-6',
+      queuePosition: 1,
+      mode: 'async',
+    });
   });
 });

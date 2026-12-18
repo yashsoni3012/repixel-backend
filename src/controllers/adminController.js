@@ -18,6 +18,8 @@ import { IMAGE_STATUS, JOB_STATUS, USER_STATUS } from '../constants/jobStatus.js
 import {
   IMAGE_TOOL_LIST,
   inferToolBlueprintFromName,
+  isAllowedTool,
+  isRemovedTool,
   normalizeModelSlug,
   normalizeToolIdentifier,
 } from '../constants/imageTools.js';
@@ -334,6 +336,11 @@ export const adminRetryJob = asyncHandler(async (req, res) => {
   if (oldJob.status !== JOB_STATUS.FAILED) {
     throw ApiError.badRequest('Only failed jobs can be retried');
   }
+  if (isRemovedTool(oldJob.toolName) || !isAllowedTool(oldJob.toolName)) {
+    throw ApiError.badRequest(
+      `Cannot retry job for removed or unavailable AI tool "${oldJob.toolName}".`
+    );
+  }
 
   const creditCost = await creditService.getToolCreditCost(oldJob.toolName, oldJob.settings);
 
@@ -421,18 +428,19 @@ function buildAIModelLookup(rawParam) {
 
 async function resolveAndValidatePlanAllowedTools(allowedTools) {
   await ensureDefaultAIModels();
-  const models = await AIModel.find().select('tool enabled').lean();
-  const validToolSet = new Set([
-    ...IMAGE_TOOL_LIST,
-    ...models.map((m) => m.tool).filter(Boolean),
-  ]);
+  const validToolSet = new Set(IMAGE_TOOL_LIST);
 
   if (!Array.isArray(allowedTools)) {
-    const enabledTools = models.filter((m) => m.enabled).map((m) => m.tool);
-    return [...new Set(enabledTools.length > 0 ? enabledTools : IMAGE_TOOL_LIST)];
+    return [...IMAGE_TOOL_LIST];
   }
 
   const normalized = [...new Set(allowedTools.map((t) => normalizeToolIdentifier(t)).filter(Boolean))];
+  const removed = normalized.filter((t) => isRemovedTool(t));
+  if (removed.length > 0) {
+    throw ApiError.badRequest(
+      `Removed AI tools cannot be assigned to plans: ${removed.join(', ')}`
+    );
+  }
   const invalid = normalized.filter((t) => !validToolSet.has(t));
   if (invalid.length > 0) {
     throw ApiError.badRequest(
@@ -445,10 +453,13 @@ async function resolveAndValidatePlanAllowedTools(allowedTools) {
 export const listAIModels = asyncHandler(async (req, res) => {
   await ensureDefaultAIModels();
   const { page, limit, skip, sort } = parsePagination(req.query);
-  const filter = {};
+  const filter = { tool: { $in: IMAGE_TOOL_LIST } };
   if (req.query.enabled === 'true') filter.enabled = true;
   if (req.query.enabled === 'false') filter.enabled = false;
-  if (req.query.tool) filter.tool = normalizeToolIdentifier(req.query.tool);
+  if (req.query.tool) {
+    const requestedTool = normalizeToolIdentifier(req.query.tool);
+    filter.tool = isAllowedTool(requestedTool) ? requestedTool : { $in: [] };
+  }
   if (req.query.search) {
     const regex = new RegExp(String(req.query.search).trim(), 'i');
     filter.$or = [
@@ -494,10 +505,20 @@ export const createAIModel = asyncHandler(async (req, res) => {
   );
 
   const explicitTool = String(req.body.tool || '').trim();
+  if (isRemovedTool(explicitTool) || isRemovedTool(req.body.name) || isRemovedTool(req.body.modelId)) {
+    throw ApiError.badRequest(
+      'Removed AI tools cannot be created or reactivated.'
+    );
+  }
   const baseTool = normalizeToolIdentifier(explicitTool || blueprint.tool);
   if (!baseTool || !/^[a-z][a-z0-9_]{1,63}$/.test(baseTool)) {
     throw ApiError.badRequest(
       'Invalid tool identifier. Use lowercase letters, numbers, and underscores.'
+    );
+  }
+  if (!isAllowedTool(baseTool)) {
+    throw ApiError.badRequest(
+      `Only the supported AI tools are allowed: ${IMAGE_TOOL_LIST.join(', ')}`
     );
   }
 
@@ -581,11 +602,29 @@ async function applyModelUpdates(req, actionName) {
 
   if (allowedUpdates.tool !== undefined) {
     allowedUpdates.tool = normalizeToolIdentifier(allowedUpdates.tool);
+    if (isRemovedTool(allowedUpdates.tool) || !isAllowedTool(allowedUpdates.tool)) {
+      throw ApiError.badRequest(
+        `Tool "${allowedUpdates.tool}" is removed or unsupported. Allowed tools: ${IMAGE_TOOL_LIST.join(', ')}`
+      );
+    }
   }
   if (allowedUpdates.endpointPath !== undefined) {
     allowedUpdates.endpointPath = await assertSupportedAIEndpoint(allowedUpdates.endpointPath);
   }
   allowedUpdates.updatedBy = req.admin._id;
+
+  const existing = await AIModel.findOne(buildAIModelLookup(req.params.id)).lean();
+  if (!existing) {
+    throw ApiError.notFound('AI model not found');
+  }
+  if (
+    allowedUpdates.enabled === true &&
+    (isRemovedTool(existing.tool) || isRemovedTool(existing.modelId) || !isAllowedTool(existing.tool))
+  ) {
+    throw ApiError.badRequest(
+      `Cannot reactivate removed AI tool "${existing.tool || existing.modelId}".`
+    );
+  }
 
   const model = await AIModel.findOneAndUpdate(
     buildAIModelLookup(req.params.id),
@@ -617,9 +656,23 @@ export const updateAIModelConfig = asyncHandler(async (req, res) => {
 
 export const updateAIModelStatus = asyncHandler(async (req, res) => {
   await ensureDefaultAIModels();
+  const nextEnabled = Boolean(req.body.enabled);
+  const existing = await AIModel.findOne(buildAIModelLookup(req.params.id)).lean();
+  if (!existing) {
+    throw ApiError.notFound('AI model not found');
+  }
+  if (
+    nextEnabled &&
+    (isRemovedTool(existing.tool) || isRemovedTool(existing.modelId) || !isAllowedTool(existing.tool))
+  ) {
+    throw ApiError.badRequest(
+      `Cannot reactivate removed AI tool "${existing.tool || existing.modelId}".`
+    );
+  }
+
   const model = await AIModel.findOneAndUpdate(
     buildAIModelLookup(req.params.id),
-    { $set: { enabled: Boolean(req.body.enabled), updatedBy: req.admin._id } },
+    { $set: { enabled: nextEnabled, updatedBy: req.admin._id } },
     { new: true }
   );
   if (!model) {

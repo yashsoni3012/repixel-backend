@@ -101,6 +101,16 @@ const imageSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    isTemporary: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    expiresAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
     deletedAt: {
       type: Date,
       default: null,

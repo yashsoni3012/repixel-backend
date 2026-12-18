@@ -17,14 +17,12 @@ export const CREDIT_TRANSACTION_TYPE_LIST = Object.freeze(
 );
 
 export const DEFAULT_TOOL_CREDITS = Object.freeze({
-  [IMAGE_TOOLS.IMAGE_ENHANCEMENT]: 1,
   [IMAGE_TOOLS.IMAGE_UPSCALING]: {
     2: 2,
     4: 4,
   },
+  [IMAGE_TOOLS.COLOR_ENHANCEMENT]: 2,
   [IMAGE_TOOLS.OLD_PHOTO_RESTORATION]: 3,
-  [IMAGE_TOOLS.FACE_RESTORATION]: 2,
-  [IMAGE_TOOLS.BACKGROUND_REMOVAL]: 1,
 });
 
 export function resolveToolCreditCost(toolName, settings = {}, toolConfigs = DEFAULT_TOOL_CREDITS) {

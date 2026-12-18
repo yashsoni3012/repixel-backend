@@ -75,7 +75,7 @@ Base URL: `/api/v1`
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `POST` | `/images/upload` | Multipart upload (`image` or `file` field; JPEG/JPG/PNG/WebP verified by magic bytes & dimensions) |
-| `POST` | `/images/process/:tool` | Upload & process (multipart) or process existing `imageId` (JSON) for `:tool` (`enhance`, `upscale`, `restore`, `face`, `remove-bg`, etc.) |
+| `POST` | `/images/process/:tool` | Upload & process (multipart) or process existing `imageId` (JSON) for `:tool` (`upscale`, `color-enhance`, `restore`) |
 | `GET` | `/images/jobs` | List user's processing jobs |
 | `GET` | `/images/jobs/:id` | Get processing job status & signed output URL |
 | `POST` | `/images/jobs/:id/cancel` | Cancel queued job & refund credits |
@@ -90,11 +90,33 @@ Base URL: `/api/v1`
 | Method | Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/processing/tools` | Public | List enabled AI tools and server-side credit costs |
-| `POST` | `/processing/jobs` | User JWT | Reserve credits & queue AI processing job (`image_enhancement`, `image_upscaling`, `old_photo_restoration`, `face_restoration`, `background_removal`) |
+| `POST` | `/processing/jobs` | User JWT | Reserve credits & queue AI processing job (`image_upscaling`, `color_enhancement`, `old_photo_restoration`) |
 | `GET` | `/processing/jobs` | User JWT | List user's processing jobs |
-| `GET` | `/processing/jobs/:id` | User JWT | Get job status, duration, errors, and output image signed URL |
-| `POST` | `/processing/jobs/:id/cancel` | User JWT | Cancel a `queued` job and refund reserved credits |
+| `GET` | `/processing/jobs/:id` | User JWT | Get job status, dimensions, upscale factor, duration, errors, and output image signed URL |
+| `POST` | `/processing/jobs/:id/cancel` | User JWT | Cancel a `queued` job, delete temporary original, and refund credits |
 | `POST` | `/processing/jobs/:id/retry` | User JWT | Retry a `failed` job |
+
+### Image Upscaler (`POST /api/v1/images/process/upscale`)
+- **Models:** Official `RealESRGAN_x2plus` (native `2x`) and `RealESRGAN_x4plus` (native `4x`).
+- **Input:** Multipart (`image` or `file`; JPEG/JPG/PNG/WebP) or JSON `{ imageId }`, plus `scale` / `upscaleFactor` (`2` or `4`, default `2`). Optional `outputFormat` (`png`, `jpeg`, `webp`).
+- **Response (`201` sync / `201` async queued):**
+  - `job`, `status`, `outputImage`, `processedImageUrl`, `outputUrl`, `resultUrl`
+  - `originalDimensions: { width, height }`
+  - `enhancedDimensions: { width, height }`
+  - `upscaleFactor: 2 | 4`
+  - `processingDurationMs`, `durationMs`, `resolution`
+  - `error` (on failure: `{ code, message, retryable }`, sanitized of internal filesystem paths)
+- **Privacy & Storage:** Direct uploads are stored in Cloudinary temporary folder (`repixel/temp`) with `isTemporary: true` and `expiresAt`, and automatically deleted after completion, permanent failure, cancellation, or TTL expiry (`TEMP_STORAGE_TTL_MINUTES`).
+
+### Color Enhancement (`POST /api/v1/images/process/color-enhance`)
+- **Engine:** Adaptive color-space-aware LAB/HSV/YCrCb OpenCV pipeline (zero research-only or non-commercial weights; preserves original dimensions — never upscales).
+- **Input:** Multipart (`image` or `file`; JPEG/JPG/PNG/WebP) or JSON `{ imageId }`, plus `mode` / `enhancementMode` (`natural`, `vibrant`, `auto`; default `auto`), optional `strength` (`0–100`), optional `outputFormat` (`png`, `jpeg`, `webp`).
+- **Response (`201` sync / `201` async queued):**
+  - `job`, `status`, `outputImage`, `processedImageUrl`, `outputUrl`, `resultUrl`
+  - `enhancementMode: "natural" | "vibrant" | "auto"`
+  - `originalDimensions: { width, height }`
+  - `enhancedDimensions: { width, height }` (always identical to original)
+  - `processingDurationMs`, `durationMs`, `error` (sanitized on failure)
 
 ## 6. Credits & Subscriptions
 
