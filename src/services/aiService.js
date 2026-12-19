@@ -357,6 +357,11 @@ export async function invokePythonAIService({
     statusCode: response.status,
     durationMs,
     contentType: contentType || 'unknown',
+    engine: data?.engine ?? null,
+    processingMethod: data?.processingMethod ?? null,
+    isAIEnhanced: typeof data?.isAIEnhanced === 'boolean' ? data.isAIEnhanced : null,
+    rssBeforeMb: data?.resources?.rssBeforeMb ?? null,
+    rssAfterMb: data?.resources?.rssAfterMb ?? null,
   });
 
   if (!response.ok) {

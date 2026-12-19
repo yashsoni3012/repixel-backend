@@ -162,6 +162,11 @@ export async function executeProcessingJob(jobId) {
       logger.info('Processing job timings recorded', {
         jobId: jobKey,
         toolName: job.toolName,
+        engine: aiResult.engine ?? null,
+        processingMethod: aiResult.processingMethod ?? null,
+        isAIEnhanced: typeof aiResult.isAIEnhanced === 'boolean' ? aiResult.isAIEnhanced : null,
+        inputSize: aiResult.originalDimensions ?? null,
+        outputSize: aiResult.enhancedDimensions ?? null,
         queueWaitMs,
         aiRequestMs,
         outputDecodeMs,
@@ -169,6 +174,8 @@ export async function executeProcessingJob(jobId) {
         totalEndToEndMs,
         tileCount: aiResult.tileCount ?? null,
         tileSize: aiResult.tileSize ?? null,
+        rssBeforeMb: aiResult.resources?.rssBeforeMb ?? null,
+        rssAfterMb: aiResult.resources?.rssAfterMb ?? null,
       });
       if (aiResult.originalDimensions?.width && aiResult.originalDimensions?.height) {
         job.originalDimensions = {
@@ -187,6 +194,18 @@ export async function executeProcessingJob(jobId) {
       }
       if (aiResult.enhancementMode) {
         job.enhancementMode = String(aiResult.enhancementMode);
+      }
+      if (aiResult.processingMethod) {
+        job.processingMethod = String(aiResult.processingMethod);
+      }
+      if (aiResult.engine) {
+        job.engine = String(aiResult.engine);
+      }
+      if (typeof aiResult.isAIEnhanced === 'boolean') {
+        job.isAIEnhanced = aiResult.isAIEnhanced;
+      }
+      if (aiResult.engineNotice || aiResult.fallbackReason) {
+        job.engineNotice = String(aiResult.engineNotice || aiResult.fallbackReason);
       }
       job.creditsConsumed = job.creditsReserved;
       job.error = { code: null, message: null, retryable: false };

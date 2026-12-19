@@ -105,6 +105,22 @@ const processingJobSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    processingMethod: {
+      type: String,
+      default: null,
+    },
+    engine: {
+      type: String,
+      default: null,
+    },
+    isAIEnhanced: {
+      type: Boolean,
+      default: null,
+    },
+    engineNotice: {
+      type: String,
+      default: null,
+    },
     error: {
       code: { type: String, default: null },
       message: { type: String, default: null },
