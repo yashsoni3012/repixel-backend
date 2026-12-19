@@ -12,7 +12,7 @@ import { buildApiCatalog } from './utils/apiCatalog.js';
 import { sanitizeRequest } from './middleware/validateMiddleware.js';
 import { globalRateLimiter } from './middleware/rateLimitMiddleware.js';
 import { errorHandler, notFoundHandler } from './middleware/errorMiddleware.js';
-import { getRedisStatus, isQueueReady } from './jobs/processingQueue.js';
+import { getQueueName, getRedisStatus, isQueueReady } from './jobs/processingQueue.js';
 
 import authRoutes from './routes/authRoutes.js';
 import adminAuthRoutes from './routes/adminAuthRoutes.js';
@@ -97,6 +97,7 @@ app.get(`${apiBase}/health`, (_req, res) => {
     database: dbReady ? 'connected' : 'disconnected',
     transactionsSupported: isTransactionSupported(),
     queue: isQueueReady() ? 'bullmq' : 'async_fallback',
+    queueName: getQueueName(),
     redis: getRedisStatus(),
     services: {
       googleOAuthConfigured:

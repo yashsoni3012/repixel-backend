@@ -881,4 +881,32 @@ describe('Credit Rules, Deduction Safety & AI Processing Jobs', () => {
       retryable: false,
     });
   });
+
+  it('validates old photo restoration mode and rejects unsupported restoration modes', async () => {
+    const imageId = 51;
+    vi.spyOn(Image, 'findOne').mockResolvedValue({
+      _id: imageId,
+      user: userId,
+      status: IMAGE_STATUS.ACTIVE,
+      metadata: { width: 800, height: 600, format: 'jpeg' },
+      secureUrl: 'https://res.cloudinary.com/demo/vintage.jpg',
+    });
+    vi.spyOn(AIModel, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue({
+        modelId: 'repixel-restore-scratch-v1',
+        name: 'Old Photo Restoration',
+        tool: IMAGE_TOOLS.OLD_PHOTO_RESTORATION,
+        enabled: true,
+        maxResolution: { width: 2048, height: 2048 },
+        defaultSettings: { scratchRemoval: true, strength: 65, colorize: false },
+      }),
+    });
+
+    const badRes = await request(app)
+      .post('/api/v1/images/process/restore-photo')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ imageId: String(imageId), mode: 'ai_hallucinate' });
+    expect(badRes.status).toBe(400);
+    expect(badRes.body.message).toMatch(/Invalid restoration mode/i);
+  });
 });

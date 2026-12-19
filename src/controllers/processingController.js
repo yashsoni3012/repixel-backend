@@ -107,8 +107,45 @@ function validateColorEnhanceSettings(toolName, settings = {}) {
   };
 }
 
+const RESTORATION_MODES = new Set(['general', 'conservative']);
+
+function validateRestoreSettings(toolName, settings = {}) {
+  if (toolName !== IMAGE_TOOLS.OLD_PHOTO_RESTORATION) {
+    return settings;
+  }
+  const rawMode = settings.mode ?? 'general';
+  const mode = String(rawMode).trim().toLowerCase();
+  if (!RESTORATION_MODES.has(mode)) {
+    throw ApiError.badRequest(
+      'Invalid restoration mode. Supported values are: general, conservative.'
+    );
+  }
+  let strength = settings.strength ?? 65;
+  strength = Number(strength);
+  if (!Number.isFinite(strength)) {
+    throw ApiError.badRequest('Invalid restoration strength. Expected a number between 10 and 100.');
+  }
+  if (strength > 0 && strength <= 1) {
+    strength = Math.round(strength * 100);
+  }
+  strength = Math.max(10, Math.min(100, Math.round(strength)));
+
+  return {
+    ...settings,
+    mode,
+    strength,
+    scratchRemoval: settings.scratchRemoval !== false,
+    fadingCorrection: settings.fadingCorrection !== false,
+    mildSharpen: settings.mildSharpen !== false,
+    colorize: false,
+  };
+}
+
 function validateToolSettings(toolName, settings = {}) {
-  return validateColorEnhanceSettings(toolName, validateUpscaleSettings(toolName, settings));
+  return validateRestoreSettings(
+    toolName,
+    validateColorEnhanceSettings(toolName, validateUpscaleSettings(toolName, settings))
+  );
 }
 
 async function startProcessingJobForUser(

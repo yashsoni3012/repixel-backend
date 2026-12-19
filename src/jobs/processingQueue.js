@@ -11,8 +11,12 @@ import { generateSignedImageUrl } from '../services/storageService.js';
 import { deleteTemporaryOriginalImage, uploadProcessedImage } from '../services/imageService.js';
 import { finalizeReservedCredits, refundReservedCredits } from '../services/creditService.js';
 
-const QUEUE_NAME = 'repixel-ai-processing';
+const QUEUE_NAME = env.queue.name;
 const activeJobsInProcess = new Set();
+
+export function getQueueName() {
+  return QUEUE_NAME;
+}
 
 function sanitizeErrorMessage(message) {
   return String(message || 'AI processing failed')
@@ -49,6 +53,10 @@ export async function executeProcessingJob(jobId) {
   try {
     const job = await ProcessingJob.findById(jobId);
     if (!job) {
+      logger.warn('Queued processing job not found in MongoDB (check queue isolation across environments)', {
+        jobId: jobKey,
+        queueName: QUEUE_NAME,
+      });
       return null;
     }
 
@@ -417,7 +425,7 @@ export async function initProcessingQueue() {
     });
 
     queueReady = true;
-    logger.info('BullMQ Redis processing queue initialized');
+    logger.info('BullMQ Redis processing queue initialized', { queueName: QUEUE_NAME });
     return true;
   } catch (error) {
     queueReady = false;

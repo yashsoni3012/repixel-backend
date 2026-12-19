@@ -154,6 +154,11 @@ const env = {
   },
 
   queue: {
+    name:
+      (process.env.QUEUE_NAME || '').trim() ||
+      (process.env.NODE_ENV === 'production'
+        ? 'repixel-ai-processing-prod'
+        : 'repixel-ai-processing-dev'),
     workerConcurrency: Math.min(4, Math.max(1, Math.floor(parseNumber(process.env.QUEUE_WORKER_CONCURRENCY, 1)))),
     maxWaitingJobs: Math.max(1, Math.floor(parseNumber(process.env.QUEUE_MAX_WAITING_JOBS, 50))),
     staleJobTimeoutMs: Math.max(60000, Math.floor(parseNumber(process.env.QUEUE_STALE_JOB_TIMEOUT_MS, 420000))),
