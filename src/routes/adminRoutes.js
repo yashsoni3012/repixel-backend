@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as adminController from '../controllers/adminController.js';
 import * as adminAuthController from '../controllers/adminAuthController.js';
+import * as ratingController from '../controllers/ratingController.js';
 import { authenticateAdmin } from '../middleware/adminAuthMiddleware.js';
 import { requirePermissions } from '../middleware/roleMiddleware.js';
 import { validate } from '../middleware/validateMiddleware.js';
@@ -28,6 +29,12 @@ import {
   updateUserStatusSchema,
 } from '../validators/adminValidator.js';
 import { complaintReplySchema } from '../validators/paymentValidator.js';
+import {
+  listRatingsQuerySchema,
+  listRatingUsersQuerySchema,
+  ratingIdParamSchema,
+  updateRatingSchema,
+} from '../validators/ratingValidator.js';
 
 const router = Router();
 
@@ -364,6 +371,38 @@ router.delete(
   requirePermissions(PERMISSIONS.PROMOTIONS_MANAGE),
   validate(objectIdParamSchema),
   adminController.deletePromotion
+);
+
+// Ratings & Reviews
+router.get(
+  '/ratings',
+  requirePermissions(PERMISSIONS.RATINGS_VIEW),
+  validate(listRatingsQuerySchema),
+  ratingController.adminListRatings
+);
+router.get(
+  '/ratings/users',
+  requirePermissions(PERMISSIONS.RATINGS_VIEW),
+  validate(listRatingUsersQuerySchema),
+  ratingController.adminListRatingsByUser
+);
+router.get(
+  '/ratings/:id',
+  requirePermissions(PERMISSIONS.RATINGS_VIEW),
+  validate(ratingIdParamSchema),
+  ratingController.adminGetRatingById
+);
+router.patch(
+  '/ratings/:id',
+  requirePermissions(PERMISSIONS.RATINGS_MANAGE),
+  validate(updateRatingSchema),
+  ratingController.adminUpdateRating
+);
+router.delete(
+  '/ratings/:id',
+  requirePermissions(PERMISSIONS.RATINGS_MANAGE),
+  validate(ratingIdParamSchema),
+  ratingController.adminDeleteRating
 );
 
 // Activity Logs

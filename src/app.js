@@ -23,6 +23,7 @@ import subscriptionRoutes from './routes/subscriptionRoutes.js';
 import paymentRoutes from './routes/paymentRoutes.js';
 import creditRoutes from './routes/creditRoutes.js';
 import complaintRoutes from './routes/complaintRoutes.js';
+import ratingRoutes from './routes/ratingRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 
 import * as processingController from './controllers/processingController.js';
@@ -123,6 +124,7 @@ app.use(`${apiBase}/subscriptions`, subscriptionRoutes);
 app.use(`${apiBase}/payments`, paymentRoutes);
 app.use(`${apiBase}/credits`, creditRoutes);
 app.use(`${apiBase}/complaints`, complaintRoutes);
+app.use(`${apiBase}/ratings`, ratingRoutes);
 app.use(`${apiBase}/admin`, adminRoutes);
 
 app.use(notFoundHandler);

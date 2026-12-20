@@ -11,6 +11,7 @@ import SubscriptionPlan from './models/SubscriptionPlan.js';
 import Subscription from './models/Subscription.js';
 import Payment from './models/Payment.js';
 import Complaint from './models/Complaint.js';
+import Rating from './models/Rating.js';
 import Coupon from './models/Coupon.js';
 import ActivityLog from './models/ActivityLog.js';
 import AIModel from './models/AIModel.js';
@@ -84,6 +85,7 @@ async function startServer() {
     { model: Subscription, counterName: 'subscriptions' },
     { model: Payment, counterName: 'payments' },
     { model: Complaint, counterName: 'complaints' },
+    { model: Rating, counterName: 'ratings' },
     { model: Coupon, counterName: 'coupons' },
     { model: ActivityLog, counterName: 'activitylogs' },
     { model: AIModel, counterName: 'aimodels' },

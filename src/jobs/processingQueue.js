@@ -377,7 +377,7 @@ export async function initProcessingQueue() {
         attempts: 3,
         backoff: {
           type: 'exponential',
-          delay: 3000,
+          delay: 5000,
         },
         removeOnComplete: 500,
         removeOnFail: 500,

@@ -193,7 +193,7 @@ export function verifyAIServiceCallbackSignature(rawBody, timestamp, signature) 
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
-export async function checkAIServiceReachable(timeoutMs = 1500) {
+export async function checkAIServiceReachable(timeoutMs = 8000) {
   if (!env.aiService.url || !env.aiService.secret) {
     return {
       available: false,
@@ -250,7 +250,7 @@ export async function checkAIServiceReachable(timeoutMs = 1500) {
   });
 }
 
-export async function assertAIServiceAvailable(timeoutMs = 1500) {
+export async function assertAIServiceAvailable(timeoutMs = 8000) {
   const status = await checkAIServiceReachable(timeoutMs);
   if (!status.available) {
     throw ApiError.serviceUnavailable(status.message, [
@@ -260,11 +260,30 @@ export async function assertAIServiceAvailable(timeoutMs = 1500) {
   return status;
 }
 
+async function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function wakeAIServiceIfSleeping(maxWaitMs = 25000) {
+  if (!env.aiService.url) return false;
+  try {
+    const res = await fetch(`${env.aiService.url}/health`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(maxWaitMs),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Invokes the external Python AI service.
  * Never fakes or simulates AI output: if the service is unconfigured, unreachable,
  * times out, or returns an error, throws a structured error so the job fails cleanly
  * and reserved credits are refunded.
+ * In non-test environments, automatically wakes sleeping hosts via /health and retries
+ * transient cold-start/network/502/503/504 errors before failing.
  */
 export async function invokePythonAIService({
   job,
@@ -291,120 +310,149 @@ export async function invokePythonAIService({
     },
   });
 
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const signature = buildAIServiceSignature(requestBody, timestamp);
   const timeoutMs = Math.max(Number(modelConfig.timeoutMs || 0), env.aiService.timeoutMs);
-  const requestStartMs = Date.now();
   const safeEndpointPath = modelConfig.endpointPath;
+  const maxTransientRetries = env.isTest ? 0 : 2;
+  let lastError = null;
 
-  logger.info('Sending request to Python AI service', {
-    jobId: String(job._id),
-    toolName: job.toolName,
-    endpointPath: safeEndpointPath,
-    timeoutMs,
-  });
+  for (let attempt = 0; attempt <= maxTransientRetries; attempt += 1) {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = buildAIServiceSignature(requestBody, timestamp);
+    const requestStartMs = Date.now();
 
-  let response;
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-AI-Timestamp': timestamp,
-        'X-AI-Signature': signature,
-        'X-Internal-Service': 'repixel-node-api',
-      },
-      body: requestBody,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (networkErr) {
-    const durationMs = Date.now() - requestStartMs;
-    const isTimeout = networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError';
-    const err = new Error(
-      isTimeout
-        ? `AI processing timed out after ${timeoutMs}ms`
-        : `AI service unreachable: ${networkErr.message}`
-    );
-    err.code = isTimeout ? 'AI_PROCESSING_TIMEOUT' : 'AI_SERVICE_UNAVAILABLE';
-    err.retryable = true;
-    logger.error('Python AI service request failed', {
+    logger.info('Sending request to Python AI service', {
       jobId: String(job._id),
       toolName: job.toolName,
       endpointPath: safeEndpointPath,
-      durationMs,
-      errorType: networkErr?.name || 'NetworkError',
-      code: err.code,
-      message: err.message,
+      timeoutMs,
+      attempt: attempt + 1,
     });
-    throw err;
-  }
 
-  const durationMs = Date.now() - requestStartMs;
-  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
-  let data = null;
-  if (!contentType || contentType.includes('application/json')) {
+    let response;
     try {
-      data = await response.json();
-    } catch {
-      data = null;
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AI-Timestamp': timestamp,
+          'X-AI-Signature': signature,
+          'X-Internal-Service': 'repixel-node-api',
+        },
+        body: requestBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (networkErr) {
+      const durationMs = Date.now() - requestStartMs;
+      const isTimeout = networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError';
+      const err = new Error(
+        isTimeout
+          ? `AI processing timed out after ${timeoutMs}ms`
+          : `AI service unreachable: ${networkErr.message}`
+      );
+      err.code = isTimeout ? 'AI_PROCESSING_TIMEOUT' : 'AI_SERVICE_UNAVAILABLE';
+      err.retryable = true;
+      lastError = err;
+
+      logger.error('Python AI service request failed', {
+        jobId: String(job._id),
+        toolName: job.toolName,
+        endpointPath: safeEndpointPath,
+        attempt: attempt + 1,
+        durationMs,
+        errorType: networkErr?.name || 'NetworkError',
+        code: err.code,
+        message: err.message,
+      });
+
+      if (attempt < maxTransientRetries && !isTimeout) {
+        await sleep((attempt + 1) * 2000);
+        await wakeAIServiceIfSleeping(25000);
+        continue;
+      }
+      throw err;
     }
-  }
 
-  logger.info('Received response from Python AI service', {
-    jobId: String(job._id),
-    toolName: job.toolName,
-    endpointPath: safeEndpointPath,
-    statusCode: response.status,
-    durationMs,
-    contentType: contentType || 'unknown',
-    engine: data?.engine ?? null,
-    processingMethod: data?.processingMethod ?? null,
-    isAIEnhanced: typeof data?.isAIEnhanced === 'boolean' ? data.isAIEnhanced : null,
-    rssBeforeMb: data?.resources?.rssBeforeMb ?? null,
-    rssAfterMb: data?.resources?.rssAfterMb ?? null,
-  });
+    const durationMs = Date.now() - requestStartMs;
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+    let data = null;
+    if (!contentType || contentType.includes('application/json')) {
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+    }
 
-  if (!response.ok) {
-    const isBadGateway = response.status === 502;
-    const isGatewayTimeout = response.status === 504;
-    const fallbackMessage = isBadGateway
-      ? 'AI service returned HTTP 502 (worker crashed, restarted, or ran out of memory/timeout on host)'
-      : isGatewayTimeout
-        ? 'AI service returned HTTP 504 (gateway timeout during processing)'
-        : `AI service returned HTTP ${response.status}`;
-
-    const err = new Error(data?.message || fallbackMessage);
-    err.code =
-      data?.code ||
-      (isBadGateway
-        ? 'AI_SERVICE_BAD_GATEWAY'
-        : isGatewayTimeout
-          ? 'AI_PROCESSING_TIMEOUT'
-          : 'AI_SERVICE_ERROR');
-    err.upstreamStatus = response.status;
-    err.retryable =
-      typeof data?.retryable === 'boolean'
-        ? data.retryable
-        : response.status >= 500 || response.status === 429;
-    logger.error('Python AI service returned error response', {
+    logger.info('Received response from Python AI service', {
       jobId: String(job._id),
       toolName: job.toolName,
       endpointPath: safeEndpointPath,
+      attempt: attempt + 1,
       statusCode: response.status,
       durationMs,
-      code: err.code,
-      retryable: err.retryable,
-      message: err.message,
+      contentType: contentType || 'unknown',
+      engine: data?.engine ?? null,
+      processingMethod: data?.processingMethod ?? null,
+      isAIEnhanced: typeof data?.isAIEnhanced === 'boolean' ? data.isAIEnhanced : null,
+      rssBeforeMb: data?.resources?.rssBeforeMb ?? null,
+      rssAfterMb: data?.resources?.rssAfterMb ?? null,
     });
-    throw err;
+
+    if (!response.ok) {
+      const isBadGateway = response.status === 502;
+      const isGatewayTimeout = response.status === 504;
+      const fallbackMessage = isBadGateway
+        ? 'AI service returned HTTP 502 (worker crashed, restarted, or ran out of memory/timeout on host)'
+        : isGatewayTimeout
+          ? 'AI service returned HTTP 504 (gateway timeout during processing)'
+          : `AI service returned HTTP ${response.status}`;
+
+      const err = new Error(data?.message || fallbackMessage);
+      err.code =
+        data?.code ||
+        (isBadGateway
+          ? 'AI_SERVICE_BAD_GATEWAY'
+          : isGatewayTimeout
+            ? 'AI_PROCESSING_TIMEOUT'
+            : 'AI_SERVICE_ERROR');
+      err.upstreamStatus = response.status;
+      err.retryable =
+        typeof data?.retryable === 'boolean'
+          ? data.retryable
+          : response.status >= 500 || response.status === 429;
+      lastError = err;
+
+      logger.error('Python AI service returned error response', {
+        jobId: String(job._id),
+        toolName: job.toolName,
+        endpointPath: safeEndpointPath,
+        attempt: attempt + 1,
+        statusCode: response.status,
+        durationMs,
+        code: err.code,
+        retryable: err.retryable,
+        message: err.message,
+      });
+
+      const isTransientStatus =
+        err.retryable && (response.status === 502 || response.status === 503 || response.status === 504);
+      if (attempt < maxTransientRetries && isTransientStatus) {
+        await sleep((attempt + 1) * 2500);
+        await wakeAIServiceIfSleeping(25000);
+        continue;
+      }
+      throw err;
+    }
+
+    if (!data || (!data.outputBase64 && !data.outputUrl)) {
+      const err = new Error('AI service returned an invalid response without output image');
+      err.code = 'AI_INVALID_RESPONSE';
+      err.retryable = false;
+      throw err;
+    }
+
+    return data;
   }
 
-  if (!data || (!data.outputBase64 && !data.outputUrl)) {
-    const err = new Error('AI service returned an invalid response without output image');
-    err.code = 'AI_INVALID_RESPONSE';
-    err.retryable = false;
-    throw err;
-  }
-
-  return data;
+  throw lastError;
 }
